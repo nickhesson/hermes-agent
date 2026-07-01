@@ -993,6 +993,12 @@ class APIServerAdapter(BasePlatformAdapter):
         supplied = request.headers.get("X-Hermes-Human-Approval", "").strip()
         return bool(supplied) and hmac.compare_digest(supplied, self._human_approval_key)
 
+    # NOTE (2026-07-01 incident): every kanban handler runs its sqlite work
+    # via asyncio.to_thread — plugin_api/kanban_db are synchronous with a
+    # busy_timeout of up to 120s, and running them on the event loop stalls
+    # ALL of api_server (and the gateway heartbeats) whenever the kanban DB
+    # is contended.  Do not call kapi/kanban_db directly from a handler.
+
     async def _handle_kanban_boards(self, request: "web.Request") -> "web.Response":
         auth_err = self._check_kanban_auth(request)
         if auth_err:
@@ -1003,7 +1009,10 @@ class APIServerAdapter(BasePlatformAdapter):
             include_archived = _coerce_request_bool(
                 request.query.get("include_archived"), default=False,
             )
-            return web.json_response(kapi.list_boards(include_archived=include_archived))
+            payload = await asyncio.to_thread(
+                kapi.list_boards, include_archived=include_archived,
+            )
+            return web.json_response(payload)
         except Exception as exc:
             return self._handle_kanban_exception(exc)
 
@@ -1017,13 +1026,15 @@ class APIServerAdapter(BasePlatformAdapter):
             include_archived = _coerce_request_bool(
                 request.query.get("include_archived"), default=False,
             )
-            return web.json_response(kapi.get_board(
+            payload = await asyncio.to_thread(
+                kapi.get_board,
                 tenant=request.query.get("tenant"),
                 include_archived=include_archived,
                 board=request.query.get("board"),
                 workflow_template_id=request.query.get("workflow_template_id"),
                 current_step_key=request.query.get("current_step_key"),
-            ))
+            )
+            return web.json_response(payload)
         except Exception as exc:
             return self._handle_kanban_exception(exc)
 
@@ -1034,7 +1045,10 @@ class APIServerAdapter(BasePlatformAdapter):
         try:
             from plugins.kanban.dashboard import plugin_api as kapi
 
-            return web.json_response(kapi.get_stats(board=request.query.get("board")))
+            payload = await asyncio.to_thread(
+                kapi.get_stats, board=request.query.get("board"),
+            )
+            return web.json_response(payload)
         except Exception as exc:
             return self._handle_kanban_exception(exc)
 
@@ -1045,7 +1059,10 @@ class APIServerAdapter(BasePlatformAdapter):
         try:
             from plugins.kanban.dashboard import plugin_api as kapi
 
-            return web.json_response(kapi.get_assignees(board=request.query.get("board")))
+            payload = await asyncio.to_thread(
+                kapi.get_assignees, board=request.query.get("board"),
+            )
+            return web.json_response(payload)
         except Exception as exc:
             return self._handle_kanban_exception(exc)
 
@@ -1057,7 +1074,6 @@ class APIServerAdapter(BasePlatformAdapter):
             from plugins.kanban.dashboard import plugin_api as kapi
             from hermes_cli import kanban_db
 
-            board = kapi._resolve_board(request.query.get("board"))
             status = request.query.get("status") or None
             assignee = request.query.get("assignee") or None
             tenant = request.query.get("tenant") or None
@@ -1066,27 +1082,34 @@ class APIServerAdapter(BasePlatformAdapter):
             )
             limit_raw = request.query.get("limit")
             limit = int(limit_raw) if limit_raw else None
-            conn = kapi._conn(board=board)
-            try:
-                tasks = kanban_db.list_tasks(
-                    conn,
-                    status=status,
-                    assignee=assignee,
-                    tenant=tenant,
-                    include_archived=include_archived,
-                    limit=limit,
-                    order_by=request.query.get("order_by") or None,
-                )
-                summaries = kanban_db.latest_summaries(conn, [t.id for t in tasks])
-                return web.json_response({
-                    "tasks": [
-                        kapi._task_dict(t, latest_summary=summaries.get(t.id))
-                        for t in tasks
-                    ],
-                    "count": len(tasks),
-                })
-            finally:
-                conn.close()
+            order_by = request.query.get("order_by") or None
+            board_param = request.query.get("board")
+
+            def _list_tasks_sync() -> dict:
+                board = kapi._resolve_board(board_param)
+                conn = kapi._conn(board=board)
+                try:
+                    tasks = kanban_db.list_tasks(
+                        conn,
+                        status=status,
+                        assignee=assignee,
+                        tenant=tenant,
+                        include_archived=include_archived,
+                        limit=limit,
+                        order_by=order_by,
+                    )
+                    summaries = kanban_db.latest_summaries(conn, [t.id for t in tasks])
+                    return {
+                        "tasks": [
+                            kapi._task_dict(t, latest_summary=summaries.get(t.id))
+                            for t in tasks
+                        ],
+                        "count": len(tasks),
+                    }
+                finally:
+                    conn.close()
+
+            return web.json_response(await asyncio.to_thread(_list_tasks_sync))
         except Exception as exc:
             return self._handle_kanban_exception(exc)
 
@@ -1101,7 +1124,10 @@ class APIServerAdapter(BasePlatformAdapter):
             from plugins.kanban.dashboard import plugin_api as kapi
 
             payload = kapi.CreateTaskBody.model_validate(body)
-            return web.json_response(kapi.create_task(payload, board=request.query.get("board")))
+            result = await asyncio.to_thread(
+                kapi.create_task, payload, board=request.query.get("board"),
+            )
+            return web.json_response(result)
         except Exception as exc:
             return self._handle_kanban_exception(exc)
 
@@ -1117,12 +1143,14 @@ class APIServerAdapter(BasePlatformAdapter):
 
             payload = kapi.UpdateTaskBody.model_validate(body)
             task_id = request.match_info["task_id"]
-            return web.json_response(kapi.update_task(
+            result = await asyncio.to_thread(
+                kapi.update_task,
                 task_id,
                 payload,
                 board=request.query.get("board"),
                 human_approved=self._kanban_human_approved(request),
-            ))
+            )
+            return web.json_response(result)
         except Exception as exc:
             return self._handle_kanban_exception(exc)
 
@@ -1138,9 +1166,11 @@ class APIServerAdapter(BasePlatformAdapter):
 
             payload = kapi.CommentBody.model_validate(body)
             task_id = request.match_info["task_id"]
-            return web.json_response(kapi.add_comment(
+            result = await asyncio.to_thread(
+                kapi.add_comment,
                 task_id, payload, board=request.query.get("board"),
-            ))
+            )
+            return web.json_response(result)
         except Exception as exc:
             return self._handle_kanban_exception(exc)
 
@@ -1154,11 +1184,13 @@ class APIServerAdapter(BasePlatformAdapter):
             max_raw = request.query.get("max")
             max_n = int(max_raw) if max_raw else 8
             dry_run = _coerce_request_bool(request.query.get("dry_run"), default=False)
-            return web.json_response(kapi.dispatch(
+            result = await asyncio.to_thread(
+                kapi.dispatch,
                 dry_run=dry_run,
                 max_n=max_n,
                 board=request.query.get("board"),
-            ))
+            )
+            return web.json_response(result)
         except Exception as exc:
             return self._handle_kanban_exception(exc)
 
