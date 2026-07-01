@@ -121,6 +121,65 @@ def _resolve_profile_path(profile_name: str) -> Path:
         raise FileNotFoundError(f"profile '{profile_name}' was not found") from None
 
 
+def _kanban_root_for_profile(profile_path: Path) -> Path:
+    """Return the shared kanban root for a profile path.
+
+    Mirrors ``hermes_constants.get_default_hermes_root()``: when the profile
+    lives at ``<root>/profiles/<name>`` the kanban store is anchored at
+    ``<root>`` (the board is shared across profiles by design). Otherwise the
+    profile path itself is the root.
+    """
+    if profile_path.parent.name == "profiles":
+        return profile_path.parent.parent
+    return profile_path
+
+
+def _resolve_kanban_db_path(profile_path: Path) -> tuple[Path, str | None, str]:
+    """Resolve the kanban DB exactly like the live dispatcher does.
+
+    Reuses :mod:`hermes_cli.kanban_db` (``get_current_board`` +
+    ``kanban_db_path``) anchored to the profile's shared root via the
+    documented ``HERMES_KANBAN_HOME`` override, honouring the same env
+    overrides (``HERMES_KANBAN_DB``, ``HERMES_KANBAN_BOARD``) and the
+    ``<root>/kanban/current`` active-board file.
+
+    Falls back to the legacy per-profile ``<profile>/kanban.db`` ONLY when
+    the boards-store resolution yields a DB that does not exist on disk
+    (i.e. no boards store). Multi-board aggregation is future work; scope is
+    the single active board.
+
+    Returns ``(db_path, board_slug_or_None, source)`` where source is one of
+    ``"boards-store"`` or ``"legacy-profile"``.
+    """
+    legacy = (profile_path / "kanban.db").resolve()
+    try:
+        from hermes_cli import kanban_db
+    except Exception:
+        return legacy, None, "legacy-profile"
+
+    root = _kanban_root_for_profile(profile_path)
+    prior = os.environ.get("HERMES_KANBAN_HOME")
+    if not (prior or "").strip():
+        os.environ["HERMES_KANBAN_HOME"] = str(root)
+    try:
+        board = kanban_db.get_current_board()
+        board_db = Path(kanban_db.kanban_db_path(board)).expanduser().resolve()
+    except Exception:
+        return legacy, None, "legacy-profile"
+    finally:
+        if not (prior or "").strip():
+            if prior is None:
+                os.environ.pop("HERMES_KANBAN_HOME", None)
+            else:
+                os.environ["HERMES_KANBAN_HOME"] = prior
+
+    if board_db.exists():
+        return board_db, board, "boards-store"
+    if legacy.exists():
+        return legacy, None, "legacy-profile"
+    return board_db, board, "boards-store"
+
+
 def _default_output_dir(profile_name: str) -> Path:
     return (
         Path.cwd()
@@ -280,6 +339,8 @@ def _build_summary(
     profile_name: str,
     profile_path: Path,
     kanban_db_path: Path,
+    kanban_board: str | None,
+    kanban_source: str,
     output_dir: Path,
     sidecar_db_path: Path,
     result: dict[str, Any],
@@ -290,6 +351,8 @@ def _build_summary(
         "profile": profile_name,
         "profile_path": str(profile_path),
         "kanban_db_path": str(kanban_db_path),
+        "kanban_board": kanban_board,
+        "kanban_source": kanban_source,
         "output_dir": str(output_dir),
         "sidecar_db_path": str(sidecar_db_path),
         "snapshot": result,
@@ -356,7 +419,7 @@ def cmd_autonomy(args: argparse.Namespace) -> int:
 
     profile_name = str(args.profile)
     profile_path = _resolve_profile_path(profile_name)
-    kanban_db_path = (profile_path / "kanban.db").resolve()
+    kanban_db_path, kanban_board, kanban_source = _resolve_kanban_db_path(profile_path)
     output_dir = _resolve_path(args.output_dir) if args.output_dir else _default_output_dir(profile_name)
     sidecar_db_path = (
         _resolve_path(args.sidecar_db) if args.sidecar_db else _default_sidecar_db(profile_name)
@@ -400,6 +463,8 @@ def cmd_autonomy(args: argparse.Namespace) -> int:
         profile_name=profile_name,
         profile_path=profile_path,
         kanban_db_path=kanban_db_path,
+        kanban_board=kanban_board,
+        kanban_source=kanban_source,
         output_dir=output_dir,
         sidecar_db_path=sidecar_db_path,
         result=result,

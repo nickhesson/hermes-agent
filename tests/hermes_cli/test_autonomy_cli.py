@@ -17,13 +17,11 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _make_profile(tmp_path):
-    profiles_root = tmp_path / "profiles"
-    profile = profiles_root / "nick-core-native"
-    (profile / "cron").mkdir(parents=True)
-    (profile / "cron" / "jobs.json").write_text(json.dumps({"jobs": []}), encoding="utf-8")
-    kanban = profile / "kanban.db"
-    conn = sqlite3.connect(kanban)
+def _make_kanban_db(path, *, task_id="t_cli_snapshot", title="Repair local CLI snapshot acceptance", workspace=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if workspace is None:
+        workspace = str(path.parent / "workspace")
+    conn = sqlite3.connect(path)
     conn.execute(
         "CREATE TABLE tasks ("
         "id TEXT PRIMARY KEY, title TEXT, body TEXT, status TEXT, "
@@ -33,13 +31,13 @@ def _make_profile(tmp_path):
     conn.execute(
         "INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
-            "t_cli_snapshot",
-            "Repair local CLI snapshot acceptance",
+            task_id,
+            title,
             "Local worktree-only report generation failed twice; inspect logs before retry.",
             "ready",
             2,
             1,
-            str(tmp_path / "workspace"),
+            workspace,
             "pytest fixture failure with changed local assertion",
             "local assertion failed twice",
             "approval required",
@@ -47,12 +45,27 @@ def _make_profile(tmp_path):
     )
     conn.commit()
     conn.close()
+    return path
+
+
+def _make_profile(tmp_path):
+    profiles_root = tmp_path / "profiles"
+    profile = profiles_root / "nick-core-native"
+    (profile / "cron").mkdir(parents=True)
+    (profile / "cron" / "jobs.json").write_text(json.dumps({"jobs": []}), encoding="utf-8")
+    kanban = _make_kanban_db(profile / "kanban.db", workspace=str(tmp_path / "workspace"))
     return profiles_root, profile, kanban
+
+
+def _clear_kanban_env(monkeypatch):
+    for var in ("HERMES_KANBAN_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+        monkeypatch.delenv(var, raising=False)
 
 
 def _run_fixture_snapshot(tmp_path, monkeypatch, *, output_dir=None, sidecar_db=None):
     profiles_root, profile, kanban = _make_profile(tmp_path)
     monkeypatch.setattr(autonomy_cli, "DEFAULT_PROFILE_ROOT", profiles_root)
+    _clear_kanban_env(monkeypatch)
     output = output_dir or (tmp_path / "out")
     sidecar = sidecar_db or (tmp_path / "scratch" / "autonomy.db")
     args = _parser().parse_args(
@@ -202,6 +215,106 @@ def test_autonomy_snapshot_refuses_old_live_artifact_dir(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="old live artifact"):
         autonomy_cli.cmd_autonomy(args)
+
+
+def _run_snapshot_for_profile(tmp_path, profiles_root, *, output=None, sidecar=None):
+    output = output or (tmp_path / "out")
+    sidecar = sidecar or (tmp_path / "scratch" / "autonomy.db")
+    args = _parser().parse_args(
+        [
+            "autonomy",
+            "snapshot",
+            "--profile",
+            "nick-core-native",
+            "--output-dir",
+            str(output),
+            "--sidecar-db",
+            str(sidecar),
+        ]
+    )
+    rc = autonomy_cli.cmd_autonomy(args)
+    return rc, output, sidecar
+
+
+def test_autonomy_snapshot_reads_active_board_from_boards_store(tmp_path, monkeypatch):
+    profiles_root, profile, legacy = _make_profile(tmp_path)
+    # Stale legacy per-profile DB has a different task than the boards store.
+    board_db = _make_kanban_db(
+        tmp_path / "kanban" / "boards" / "studio-board" / "kanban.db",
+        task_id="t_boards_store",
+        title="Refresh studio board snapshot fixture",
+    )
+    (tmp_path / "kanban" / "current").write_text("studio-board\n", encoding="utf-8")
+    monkeypatch.setattr(autonomy_cli, "DEFAULT_PROFILE_ROOT", profiles_root)
+    _clear_kanban_env(monkeypatch)
+
+    rc, output, _sidecar = _run_snapshot_for_profile(tmp_path, profiles_root)
+
+    assert rc == 0
+    summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+    assert summary["kanban_db_path"] == str(board_db.resolve())
+    assert summary["kanban_board"] == "studio-board"
+    assert summary["kanban_source"] == "boards-store"
+    payload = (output / "nick_inbox_autonomy_control_plane.json").read_text(encoding="utf-8")
+    assert "t_boards_store" in payload
+    assert "t_cli_snapshot" not in payload
+    assert legacy.exists()
+
+
+def test_autonomy_snapshot_falls_back_to_legacy_when_current_missing(tmp_path, monkeypatch):
+    profiles_root, profile, legacy = _make_profile(tmp_path)
+    # Boards store absent: no <root>/kanban/current and no <root>/kanban.db.
+    monkeypatch.setattr(autonomy_cli, "DEFAULT_PROFILE_ROOT", profiles_root)
+    _clear_kanban_env(monkeypatch)
+
+    rc, output, _sidecar = _run_snapshot_for_profile(tmp_path, profiles_root)
+
+    assert rc == 0
+    summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+    assert summary["kanban_db_path"] == str(legacy.resolve())
+    assert summary["kanban_board"] is None
+    assert summary["kanban_source"] == "legacy-profile"
+    payload = (output / "nick_inbox_autonomy_control_plane.json").read_text(encoding="utf-8")
+    assert "t_cli_snapshot" in payload
+
+
+def test_autonomy_snapshot_prefers_default_board_root_db_over_legacy(tmp_path, monkeypatch):
+    profiles_root, profile, _legacy = _make_profile(tmp_path)
+    # Boards store exists with active board 'default' → <root>/kanban.db wins.
+    root_db = _make_kanban_db(
+        tmp_path / "kanban.db",
+        task_id="t_root_default_board",
+        title="Track default board root fixture",
+    )
+    monkeypatch.setattr(autonomy_cli, "DEFAULT_PROFILE_ROOT", profiles_root)
+    _clear_kanban_env(monkeypatch)
+
+    rc, output, _sidecar = _run_snapshot_for_profile(tmp_path, profiles_root)
+
+    assert rc == 0
+    summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+    assert summary["kanban_db_path"] == str(root_db.resolve())
+    assert summary["kanban_board"] == "default"
+    assert summary["kanban_source"] == "boards-store"
+    payload = (output / "nick_inbox_autonomy_control_plane.json").read_text(encoding="utf-8")
+    assert "t_root_default_board" in payload
+
+
+def test_resolve_kanban_db_path_honours_board_env_override(tmp_path, monkeypatch):
+    profiles_root, profile, _legacy = _make_profile(tmp_path)
+    env_db = _make_kanban_db(
+        tmp_path / "kanban" / "boards" / "env-board" / "kanban.db",
+        task_id="t_env_board",
+    )
+    (tmp_path / "kanban" / "current").write_text("env-board\n", encoding="utf-8")
+    _clear_kanban_env(monkeypatch)
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "env-board")
+
+    path, board, source = autonomy_cli._resolve_kanban_db_path(profile)
+
+    assert path == env_db.resolve()
+    assert board == "env-board"
+    assert source == "boards-store"
 
 
 def test_autonomy_snapshot_does_not_expose_dashboard_route():
