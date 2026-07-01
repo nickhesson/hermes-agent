@@ -1143,8 +1143,12 @@ class APIServerAdapter(BasePlatformAdapter):
 
             payload = kapi.UpdateTaskBody.model_validate(body)
             task_id = request.match_info["task_id"]
+            # Call the private impl (NOT the FastAPI-decorated update_task):
+            # human_approved is a real kwarg here, computed from the verified
+            # X-Hermes-Human-Approval header. The decorated route hard-wires
+            # False so the no-auth dashboard path can't bind it from a query.
             result = await asyncio.to_thread(
-                kapi.update_task,
+                kapi._update_task_impl,
                 task_id,
                 payload,
                 board=request.query.get("board"),

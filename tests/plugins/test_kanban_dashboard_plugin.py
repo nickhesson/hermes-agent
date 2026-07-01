@@ -326,12 +326,31 @@ def test_patch_block_then_unblock(client):
     assert r.status_code == 200
     assert r.json()["task"]["status"] == "blocked"
 
+    # The unauthenticated loopback dashboard route CANNOT cross the human gate
+    # (blocked/scheduled/review → ready). It hard-wires human_approved=False,
+    # so unblocking must go through the authenticated api_server human path
+    # (X-Hermes-Human-Approval) — the dashboard is not a trusted approver.
     r = client.patch(
         f"/api/plugins/kanban/tasks/{t['id']}",
         json={"status": "ready"},
     )
-    assert r.status_code == 200
-    assert r.json()["task"]["status"] == "ready"
+    assert r.status_code == 403
+    assert "human approval" in r.json()["detail"].lower()
+
+
+def test_dashboard_route_cannot_forge_human_approval_via_query(client):
+    """Regression (adversarial review 2026-07-01): the no-auth dashboard route
+    must NOT let a caller assert the human gate through ?human_approved=true.
+    FastAPI would bind any plain bool param from the query string, so the
+    decorated route deliberately has no such param."""
+    t = client.post("/api/plugins/kanban/tasks", json={"title": "x"}).json()["task"]
+    client.patch(f"/api/plugins/kanban/tasks/{t['id']}", json={"status": "blocked"})
+    for q in ("human_approved=true", "human_approved=1", "human_approved=True"):
+        r = client.patch(
+            f"/api/plugins/kanban/tasks/{t['id']}?{q}",
+            json={"status": "ready"},
+        )
+        assert r.status_code == 403, f"query {q!r} forged approval: {r.text}"
 
 
 def test_patch_schedule_then_unblock(client):
@@ -348,12 +367,14 @@ def test_patch_schedule_then_unblock(client):
     scheduled = next(c for c in columns if c["name"] == "scheduled")
     assert any(x["id"] == t["id"] for x in scheduled["tasks"])
 
+    # scheduled → ready is gated on the unauthenticated dashboard route (see
+    # test_patch_block_then_unblock) — activation requires the authenticated
+    # human-approval path.
     r = client.patch(
         f"/api/plugins/kanban/tasks/{t['id']}",
         json={"status": "ready"},
     )
-    assert r.status_code == 200
-    assert r.json()["task"]["status"] == "ready"
+    assert r.status_code == 403
 
 
 def test_patch_drag_drop_move_todo_to_ready(client):

@@ -823,15 +823,28 @@ def update_task(
     task_id: str,
     payload: UpdateTaskBody,
     board: Optional[str] = Query(None),
+):
+    # SECURITY: this FastAPI-decorated route deliberately has NO
+    # ``human_approved`` parameter. The dashboard runs on loopback with no
+    # auth, and FastAPI sources any plain bool param from the query string —
+    # so a signature like ``human_approved: bool = False`` would let ANY local
+    # process cross the review/blocked/scheduled→ready human gate via
+    # ``PATCH /api/plugins/kanban/tasks/{id}?human_approved=true`` (found by
+    # adversarial review 2026-07-01). The cookie/loopback dashboard path is
+    # therefore hard-wired to ``human_approved=False`` and can never assert the
+    # gate. Only ``_update_task_impl`` accepts the flag, and only the
+    # api_server handler — which verified X-Hermes-Human-Approval against
+    # API_SERVER_HUMAN_APPROVAL_KEY — calls it with True.
+    return _update_task_impl(task_id, payload, board=board, human_approved=False)
+
+
+def _update_task_impl(
+    task_id: str,
+    payload: "UpdateTaskBody",
     *,
+    board: Optional[str] = None,
     human_approved: bool = False,
 ):
-    # human_approved defaults to FALSE: crossing review/blocked/scheduled →
-    # ready is the studio's human gate, and the only caller allowed to assert
-    # it is the api_server path that verified X-Hermes-Human-Approval against
-    # API_SERVER_HUMAN_APPROVAL_KEY. The cookie-authed dashboard route reaches
-    # this function via FastAPI (no explicit kwarg) and must NOT cross the
-    # gate implicitly — use the cockpit's identity-checked Approve instead.
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
