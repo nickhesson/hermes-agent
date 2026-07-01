@@ -1,0 +1,144 @@
+"""Read-only cron inventory normalization for autonomy reports."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from hermes_cli.autonomy.models import AutonomyLane, JobHealth
+
+
+_SENSITIVE_WORDS = {
+    "kvs": "business",
+    "lightspeed": "business",
+    "ecwid": "business",
+    "pos": "business",
+    "customer": "business",
+    "staff": "business",
+    "rachio": "physical",
+    "sprinkler": "physical",
+    "home assistant": "physical",
+    "restart": "runtime",
+    "mcp": "runtime",
+    "gateway": "runtime",
+    "deploy": "production",
+    "production": "production",
+}
+_SUCCESS_STATUSES = {"ok", "success", "succeeded", "pass", "passed", "complete", "completed"}
+_IN_PROGRESS_STATUSES = {"pending", "queued", "scheduled", "running", "started", "in_progress", "in-progress"}
+_FAILURE_STATUSES = {"fail", "failed", "failure", "error", "errored", "timeout", "timed_out", "cancelled", "canceled"}
+
+
+def jobs_file_for_profile(profile_path: str | Path) -> Path:
+    return Path(profile_path).expanduser() / "cron" / "jobs.json"
+
+
+def _load_jobs_json(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if isinstance(data, dict):
+        jobs = data.get("jobs", [])
+    elif isinstance(data, list):
+        jobs = data
+    else:
+        return []
+    return [job for job in jobs if isinstance(job, dict)]
+
+
+def _schedule(job: dict[str, Any]) -> str | None:
+    schedule = job.get("schedule")
+    if isinstance(schedule, dict):
+        return job.get("schedule_display") or schedule.get("value") or schedule.get("type")
+    return job.get("schedule_display") or (str(schedule) if schedule else None)
+
+
+def _deliver(job: dict[str, Any]) -> str | None:
+    deliver = job.get("deliver")
+    if isinstance(deliver, list):
+        return ", ".join(str(item) for item in deliver)
+    if deliver is None:
+        return None
+    return str(deliver)
+
+
+def _sensitivity(job: dict[str, Any]) -> str:
+    text = " ".join(
+        str(job.get(key) or "")
+        for key in ("name", "prompt", "script", "workdir", "last_error", "last_delivery_error")
+    ).casefold()
+    for word, sensitivity in _SENSITIVE_WORDS.items():
+        if word in text:
+            return sensitivity
+    return "local"
+
+
+def _hygiene_status(job: dict[str, Any]) -> str:
+    if not job.get("enabled", True):
+        return "paused"
+    if job.get("last_delivery_error"):
+        return "delivery_error"
+    last_status = str(job.get("last_status") or "").lower()
+    if last_status in _FAILURE_STATUSES:
+        return "last_run_failed"
+    if last_status in _SUCCESS_STATUSES or last_status in _IN_PROGRESS_STATUSES:
+        return "healthy"
+    # Unknown scheduler states should not create failure cards unless they are
+    # explicitly known failure words. The raw status remains on JobHealth.
+    return "healthy"
+
+
+def _display_name(job: dict[str, Any], job_id: str) -> str:
+    raw = str(job.get("name") or job.get("prompt") or job_id).strip() or job_id
+    return f"{raw[:77]}..." if len(raw) > 80 else raw
+
+
+def job_health_from_record(job: dict[str, Any]) -> JobHealth:
+    job_id = str(job.get("id") or job.get("job_id") or "unknown")
+    name = _display_name(job, job_id)
+    sensitivity = _sensitivity(job)
+    hygiene = _hygiene_status(job)
+    lane = AutonomyLane.APPROVAL_CARD if sensitivity in {"business", "physical", "runtime", "production"} else AutonomyLane.AUTO_CONTINUE
+    if hygiene in {"delivery_error", "last_run_failed"}:
+        lane = AutonomyLane.APPROVAL_CARD
+    notes = None
+    if hygiene != "healthy":
+        notes = f"Cron hygiene status: {hygiene}"
+    return JobHealth(
+        job_id=job_id,
+        name=name,
+        enabled=bool(job.get("enabled", True)),
+        state=job.get("state"),
+        schedule=_schedule(job),
+        deliver=_deliver(job),
+        last_run_at=job.get("last_run_at"),
+        last_status=job.get("last_status"),
+        last_delivery_error=job.get("last_delivery_error"),
+        lane=lane,
+        sensitivity=sensitivity,
+        hygiene_status=hygiene,
+        notes=notes,
+    )
+
+
+def read_cron_job_health(
+    *,
+    profile_path: str | Path | None = None,
+    jobs_file: str | Path | None = None,
+) -> list[JobHealth]:
+    path = Path(jobs_file).expanduser() if jobs_file else None
+    if path is None:
+        if profile_path is None:
+            try:
+                from hermes_constants import get_hermes_home
+
+                path = get_hermes_home() / "cron" / "jobs.json"
+            except Exception:
+                return []
+        else:
+            path = jobs_file_for_profile(profile_path)
+    return [job_health_from_record(job) for job in _load_jobs_json(path)]
