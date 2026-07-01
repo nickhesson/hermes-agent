@@ -131,6 +131,20 @@ class TestHostHeaderMiddleware:
             if hasattr(app.state, "bound_host"):
                 del app.state.bound_host
 
+    def test_public_url_host_accepted_for_loopback_reverse_proxy(self):
+        from hermes_cli.web_server import _is_accepted_host
+
+        assert _is_accepted_host(
+            "hermess-mac-mini.tail31ee66.ts.net:9121",
+            "127.0.0.1",
+            "https://hermess-mac-mini.tail31ee66.ts.net:9121",
+        )
+        assert not _is_accepted_host(
+            "evil.example:9121",
+            "127.0.0.1",
+            "https://hermess-mac-mini.tail31ee66.ts.net:9121",
+        )
+
     def test_no_bound_host_skips_validation(self):
         """If app.state.bound_host isn't set (e.g. running under test
         infra without calling start_server), middleware must pass through

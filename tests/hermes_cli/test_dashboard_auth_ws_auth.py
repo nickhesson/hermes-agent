@@ -342,6 +342,24 @@ class TestWsRequestIsAllowedGated:
         ws.headers = {"host": "127.0.0.1:8080"}
         assert web_server._ws_request_is_allowed(ws) is True
 
+    def test_loopback_reverse_proxy_public_url_host_allowed(self, loopback_app, monkeypatch):
+        """Loopback-bound dashboards may sit behind a trusted local reverse proxy.
+
+        HTTP middleware already allows HERMES_DASHBOARD_PUBLIC_URL for this
+        Tailscale Serve shape; WebSocket upgrades must mirror that allowance so
+        /api/pty does not reject the chat connection with host_mismatch.
+        """
+        monkeypatch.setenv(
+            "HERMES_DASHBOARD_PUBLIC_URL",
+            "https://hermess-mac-mini.tail31ee66.ts.net:9121",
+        )
+        ws = _fake_ws(query={}, client_host="127.0.0.1")
+        ws.headers = {
+            "host": "hermess-mac-mini.tail31ee66.ts.net:9121",
+            "origin": "https://hermess-mac-mini.tail31ee66.ts.net:9121",
+        }
+        assert web_server._ws_request_is_allowed(ws) is True
+
     def test_non_loopback_peer_allowed_in_insecure_public_mode(self, insecure_public_app):
         """`--host 0.0.0.0 --insecure` is an explicit LAN/public opt-in.
 

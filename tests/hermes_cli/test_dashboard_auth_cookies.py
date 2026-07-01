@@ -214,13 +214,14 @@ def test_read_pkce_cookie_round_trip():
     assert read_pkce_cookie(req) == "state=s"  # NB: cookie value stops at ';'
 
 
-def test_detect_https_via_scheme():
+def test_detect_https_via_scheme(monkeypatch):
     """``detect_https`` reads from request.url.scheme.
 
     Under uvicorn proxy_headers=True the scheme is rewritten from
     ``X-Forwarded-Proto``; that's an integration concern, not unit.
     """
     from hermes_cli.dashboard_auth.cookies import detect_https
+    monkeypatch.delenv("HERMES_DASHBOARD_PUBLIC_URL", raising=False)
     http_req = Request({
         "type": "http", "method": "GET", "path": "/", "scheme": "http",
         "headers": [], "server": ("x", 80),
@@ -231,3 +232,21 @@ def test_detect_https_via_scheme():
     })
     assert detect_https(http_req) is False
     assert detect_https(https_req) is True
+
+
+def test_detect_https_uses_public_https_url_for_tls_terminated_loopback(monkeypatch):
+    """Tailscale Serve can terminate HTTPS before local HTTP delivery.
+
+    In that mobile/OAuth shape the browser-facing origin is HTTPS even though
+    FastAPI sees a loopback HTTP request, so auth cookies must still be Secure.
+    """
+    from hermes_cli.dashboard_auth.cookies import detect_https
+    monkeypatch.setenv(
+        "HERMES_DASHBOARD_PUBLIC_URL",
+        "https://hermess-mac-mini.tail31ee66.ts.net:9121",
+    )
+    req = Request({
+        "type": "http", "method": "GET", "path": "/", "scheme": "http",
+        "headers": [], "server": ("127.0.0.1", 9121),
+    })
+    assert detect_https(req) is True

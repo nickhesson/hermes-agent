@@ -243,5 +243,26 @@ def detect_https(request: Request) -> bool:
     (which start_server enables when the gate is active), this honours
     ``X-Forwarded-Proto`` from Fly's TLS terminator. Loopback traffic is
     always HTTP so this returns False there.
+
+    Some private/mobile deployments terminate TLS before forwarding to the
+    loopback dashboard without injecting ``X-Forwarded-Proto`` (for example
+    Tailscale Serve ``tls-terminated-tcp``). In that shape the request that
+    reaches FastAPI is ``http://127.0.0.1`` even though the browser is on the
+    configured public ``https://`` origin. Honour ``HERMES_DASHBOARD_PUBLIC_URL``
+    / ``dashboard.public_url`` so OAuth PKCE and session cookies are minted as
+    Secure for the real browser-facing origin.
     """
-    return request.url.scheme == "https"
+    if request.url.scheme == "https":
+        return True
+    try:
+        from hermes_cli.dashboard_auth.prefix import resolve_public_url
+        from urllib.parse import urlparse
+
+        public_url = resolve_public_url()
+        if public_url and urlparse(public_url).scheme == "https":
+            return True
+    except Exception:
+        # Cookie security must not make local loopback unusable if config
+        # loading/parsing is broken. Fall back to the direct request scheme.
+        return False
+    return False

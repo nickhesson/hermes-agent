@@ -43,6 +43,10 @@ PUBLIC_API_PATHS: frozenset[str] = frozenset({
     # Read-only model metadata (context windows, etc.) — same shape as
     # provider catalogs already exposed on the public internet.
     "/api/model/info",
+    # Read-only model picker/catalog metadata. Desktop's shell picker uses
+    # this before a chat session exists; it returns provider/model inventory
+    # only, not secrets or session content.
+    "/api/model/options",
     # Read-only theme + plugin manifests for the dashboard skin engine.
     "/api/dashboard/themes",
     "/api/dashboard/plugins",

@@ -81,6 +81,7 @@ def test_gated_status_is_public(gated_app):
     "/api/config/defaults",
     "/api/config/schema",
     "/api/model/info",
+    "/api/model/options",
     "/api/dashboard/themes",
     "/api/dashboard/plugins",
 ])
@@ -136,6 +137,7 @@ def test_gated_static_asset_path_is_public(gated_app):
     # 404 not 401 — proves middleware let the request through to the
     # static-files mount, which then 404'd because the file isn't there.
     assert r.status_code == 404
+
 
 
 # ---------------------------------------------------------------------------
