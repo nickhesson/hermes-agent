@@ -320,8 +320,11 @@ def _acceptance_report(payload: dict[str, Any], *, output_dir: Path, permission_
             phrase.casefold() in text_lower
             for phrase in ("raw status", "process text", "Machine health detail")
         ),
-        "no_review_blocker": "review blocker" not in text_lower,
-        "no_not_recorded": "not recorded" not in text_lower,
+        # Word-boundary match so legitimate copy like "premium-preview blocker"
+        # (which contains the substring "review blocker") does not trip the
+        # placeholder-text gate; mirrors BANNED_TOP_CARD_TEXT_RE in inbox.py.
+        "no_review_blocker": re.search(r"\breview blocker\b", text_lower) is None,
+        "no_not_recorded": re.search(r"\bnot recorded\b", text_lower) is None,
         "no_high_stakes_in_safe_to_continue": not any(
             (str(item.get("risk_level") or item.get("user_visible_risk") or "").casefold() in {"high", "approval-gated", "sensitive"})
             or any(term in json.dumps(item, sort_keys=True).casefold() for term in HIGH_STAKES_TERMS)

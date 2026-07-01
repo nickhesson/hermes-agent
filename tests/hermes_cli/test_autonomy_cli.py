@@ -325,3 +325,42 @@ def test_autonomy_snapshot_does_not_expose_dashboard_route():
 
     assert "autonomy-control-plane" not in routes
     assert "/api/autonomy" not in routes
+
+
+def _write_generated(output_dir, text):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "NICK-INBOX.md").write_text(text, encoding="utf-8")
+
+
+def _min_payload():
+    # Minimal payload that passes every non-text check so we isolate the
+    # placeholder-phrase gates.
+    return {
+        "inbox_views": {
+            "executive_view": {"primary_cards": [], "highest_roi": {"title": "x"}},
+            "validation": {"ok": True},
+        }
+    }
+
+
+def test_acceptance_review_blocker_gate_allows_preview_blocker(tmp_path):
+    # Regression: "premium-preview blocker" contains the substring "review
+    # blocker" but is legitimate copy — the word-boundary gate must allow it.
+    out = tmp_path / "out"
+    _write_generated(out, "Triage Tiny Rhythm release-doctor premium-preview blocker")
+    report = autonomy_cli._acceptance_report(_min_payload(), output_dir=out, permission_ok=True)
+    assert report["checks"]["no_review_blocker"] is True
+
+
+def test_acceptance_review_blocker_gate_catches_placeholder(tmp_path):
+    out = tmp_path / "out"
+    _write_generated(out, "suggested_action: review blocker")
+    report = autonomy_cli._acceptance_report(_min_payload(), output_dir=out, permission_ok=True)
+    assert report["checks"]["no_review_blocker"] is False
+
+
+def test_acceptance_not_recorded_gate_word_boundary(tmp_path):
+    out = tmp_path / "out"
+    _write_generated(out, "value not recorded yet")
+    report = autonomy_cli._acceptance_report(_min_payload(), output_dir=out, permission_ok=True)
+    assert report["checks"]["no_not_recorded"] is False
