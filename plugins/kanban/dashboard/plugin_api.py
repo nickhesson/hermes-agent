@@ -824,8 +824,14 @@ def update_task(
     payload: UpdateTaskBody,
     board: Optional[str] = Query(None),
     *,
-    human_approved: bool = True,
+    human_approved: bool = False,
 ):
+    # human_approved defaults to FALSE: crossing review/blocked/scheduled →
+    # ready is the studio's human gate, and the only caller allowed to assert
+    # it is the api_server path that verified X-Hermes-Human-Approval against
+    # API_SERVER_HUMAN_APPROVAL_KEY. The cookie-authed dashboard route reaches
+    # this function via FastAPI (no explicit kwarg) and must NOT cross the
+    # gate implicitly — use the cockpit's identity-checked Approve instead.
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
