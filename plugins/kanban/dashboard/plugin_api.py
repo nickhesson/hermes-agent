@@ -1982,12 +1982,19 @@ def dispatch(
     dry_run: bool = Query(False),
     max_n: int = Query(8, alias="max"),
     board: Optional[str] = Query(None),
+    force_task: Optional[str] = Query(
+        None,
+        description="Comma-separated task ids whose respawn guard is bypassed "
+                    "this tick (external orchestrator stage advancement).",
+    ),
 ):
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
+        forced = {t.strip() for t in (force_task or "").split(",") if t.strip()} or None
         result = kanban_db.dispatch_once(
             conn, dry_run=dry_run, max_spawn=max_n, board=board,
+            force_task_ids=forced,
         )
         # DispatchResult is a dataclass.
         try:

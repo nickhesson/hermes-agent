@@ -4806,3 +4806,42 @@ def test_bare_connect_does_not_close_on_context_exit(tmp_path):
     # Still usable after with-block exit (the leak).
     conn.execute("SELECT 1").fetchone()
     conn.close()  # explicit close to avoid leaking THIS test
+
+
+def test_dispatch_force_task_bypasses_recent_success_guard(
+    kanban_home, all_assignees_spawnable,
+):
+    """An external orchestrator re-readies a card for its next pipeline stage
+    right after a completed run. The recent_success guard defers normal
+    dispatch for an hour — force_task_ids must bypass it for exactly the
+    listed card (and only that card)."""
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="stage-advance", assignee="a")
+        other = kb.create_task(conn, title="unforced", assignee="a")
+        now = int(__import__("time").time())
+        for t in (tid, other):
+            kb.claim_task(conn, t)
+            run_id = kb.get_task(conn, t).current_run_id
+            conn.execute(
+                "UPDATE task_runs SET outcome='completed', status='completed', "
+                "ended_at=? WHERE id=?",
+                (now, run_id),
+            )
+            conn.execute(
+                "UPDATE tasks SET status='ready', current_run_id=NULL, "
+                "claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?",
+                (t,),
+            )
+        conn.commit()
+
+        # Both cards are guarded on a normal tick.
+        res = kb.dispatch_once(conn, dry_run=True)
+        guarded = {t for t, _ in res.respawn_guarded}
+        assert {tid, other} <= guarded
+
+        # Forcing one card bypasses the guard for it alone.
+        res = kb.dispatch_once(conn, dry_run=True, force_task_ids={tid})
+        guarded = {t for t, _ in res.respawn_guarded}
+        spawnable = {t for t, _, _ in res.spawned}
+        assert tid in spawnable and tid not in guarded
+        assert other in guarded and other not in spawnable

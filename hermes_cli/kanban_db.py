@@ -6863,8 +6863,15 @@ def dispatch_once(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    force_task_ids: Optional[set] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
+
+    ``force_task_ids``: task ids whose respawn guard is bypassed this tick.
+    Used by external orchestrators that deliberately re-ready a card for its
+    next pipeline stage right after a successful run — the ``recent_success``
+    guard would otherwise defer the spawn for an hour. Claim locks, profile
+    caps, and auto-block circuit breakers still apply.
 
     Thin wrapper around :func:`_dispatch_once_locked`. It acquires a
     non-blocking, board-scoped dispatch lock (issue #35240) so that two
@@ -6897,6 +6904,7 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            force_task_ids=force_task_ids,
         )
     with _dispatch_tick_lock(db_path) as held:
         if not held:
@@ -6913,6 +6921,7 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            force_task_ids=force_task_ids,
         )
 
 
@@ -6929,6 +6938,7 @@ def _dispatch_once_locked(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    force_task_ids: Optional[set] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick.
 
@@ -7150,6 +7160,10 @@ def _dispatch_once_locked(
         # consecutive failures, so a persistent auth error eventually
         # blocks via the normal path rather than on first occurrence.
         guard_reason = check_respawn_guard(conn, row["id"])
+        if guard_reason is not None and force_task_ids and row["id"] in force_task_ids:
+            # Explicitly forced by an external orchestrator — the re-ready
+            # after a completed stage is deliberate, not a runaway respawn.
+            guard_reason = None
         if guard_reason is not None:
             result.respawn_guarded.append((row["id"], guard_reason))
             # Emit an event so operators can see why the task was

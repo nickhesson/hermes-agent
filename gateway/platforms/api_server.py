@@ -1189,6 +1189,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 dry_run=dry_run,
                 max_n=max_n,
                 board=request.query.get("board"),
+                force_task=request.query.get("force_task"),
             )
             return web.json_response(result)
         except Exception as exc:
