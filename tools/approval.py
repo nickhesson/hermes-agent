@@ -500,8 +500,15 @@ DANGEROUS_PATTERNS = [
     # Git destructive operations that can lose uncommitted work or rewrite
     # shared history. Not captured by rm/chmod/etc patterns.
     (r'\bgit\s+reset\s+--hard\b', "git reset --hard (destroys uncommitted changes)"),
+    # Publish/deploy operations must pause for a human approval gate. These
+    # are intentionally broader than destructive-only checks: even a plain
+    # publish can mutate production or public state.
     (r'\bgit\s+push\b.*--force\b', "git force push (rewrites remote history)"),
     (r'\bgit\s+push\b.*-f\b', "git force push short flag (rewrites remote history)"),
+    (r'\bgit\s+push\b', "git push / publish requires approval"),
+    (r'\bwrangler\b[^;|&\n]*\bdeploy\b', "wrangler deploy / publish requires approval"),
+    (r'\bnpx\b[^;|&\n]*\bwrangler(?:@[\w.\-]+)?\b[^;|&\n]*\bdeploy\b', "npx wrangler deploy / publish requires approval"),
+    (r'\bssh\b[^\n]*\bmacbook\b[^\n]*', "ssh MacBook publish/deploy requires approval"),
     (r'\bgit\s+clean\s+-[^\s]*f', "git clean with force (deletes untracked files)"),
     (r'\bgit\s+branch\s+-D\b', "git branch force delete"),
     # Script execution after chmod +x — catches the two-step pattern where

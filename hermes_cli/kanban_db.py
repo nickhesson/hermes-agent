@@ -7607,7 +7607,60 @@ def _default_spawn(
     profile_arg = normalize_profile_name(task.assignee)
 
     prompt = f"work kanban task {task.id}"
-    env = dict(os.environ)
+    # Workers must not inherit the dispatcher's full process environment: that
+    # can include API_SERVER_KEY / deploy tokens that would let an autonomous
+    # worker self-advance publish gates or deploy. Start from a tight allowlist
+    # and add only model/provider credentials needed for LLM calls.
+    model_credential_env = {
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_TOKEN",
+        "AZURE_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "AZURE_OPENAI_ENDPOINT",
+        "AZURE_OPENAI_AD_TOKEN",
+        "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY",
+        "GLM_API_KEY",
+        "GOOGLE_API_KEY",
+        "GROQ_API_KEY",
+        "KIMI_API_KEY",
+        "LM_API_KEY",
+        "LM_BASE_URL",
+        "MINIMAX_API_KEY",
+        "MINIMAX_CN_API_KEY",
+        "MISTRAL_API_KEY",
+        "NVIDIA_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_ORG_ID",
+        "OPENAI_ORGANIZATION",
+        "OPENAI_PROJECT",
+        "OPENROUTER_API_KEY",
+        "STEPFUN_API_KEY",
+        "XAI_API_KEY",
+        "ZAI_API_KEY",
+        "Z_AI_API_KEY",
+    }
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in {"HOME", "PATH"}
+        or key.startswith("HERMES_")
+        or key in model_credential_env
+    }
+    deny_exact = {
+        "API_SERVER_KEY",
+        "API_SERVER_HUMAN_APPROVAL_KEY",
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_ACCOUNT_ID",
+        "WRANGLER_API_TOKEN",
+        "CF_API_TOKEN",
+    }
+    deny_fragments = ("DEPLOY_TOKEN", "DEPLOY_KEY", "PUBLISH_TOKEN", "CLOUDFLARE_API_TOKEN")
+    for key in list(env):
+        if key in deny_exact or any(fragment in key for fragment in deny_fragments):
+            env.pop(key, None)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml
     # (fallback_providers, toolsets, agent settings, etc.) instead of the root

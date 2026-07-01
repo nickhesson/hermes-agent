@@ -53,6 +53,46 @@ def test_init_db_is_idempotent(kanban_home):
     assert tasks[0].title == "persisted"
 
 
+def test_default_spawn_scrubs_server_and_deploy_tokens_from_worker_env(
+    kanban_home, tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("API_SERVER_KEY", "server-key-workers-must-not-inherit")
+    monkeypatch.setenv("API_SERVER_HUMAN_APPROVAL_KEY", "human-key-workers-must-not-inherit")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-token-workers-must-not-inherit")
+    monkeypatch.setenv("WRANGLER_API_TOKEN", "wrangler-token-workers-must-not-inherit")
+    monkeypatch.setenv("OPENAI_API_KEY", "model-key-workers-still-need")
+    monkeypatch.setenv("HERMES_RUNTIME_MARKER", "keep-hermes-env")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="spawn env scrub", assignee="studio-release-gatekeeper")
+        task = kb.get_task(conn, task_id)
+
+    captured: dict[str, object] = {}
+
+    class FakeProc:
+        pid = 4242
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs["env"]
+        return FakeProc()
+
+    monkeypatch.setattr(kb, "_resolve_hermes_argv", lambda: [sys.executable, "-m", "hermes"])
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    assert kb._default_spawn(task, str(workspace)) == 4242
+    env = captured["env"]
+    assert "API_SERVER_KEY" not in env
+    assert "API_SERVER_HUMAN_APPROVAL_KEY" not in env
+    assert "CLOUDFLARE_API_TOKEN" not in env
+    assert "WRANGLER_API_TOKEN" not in env
+    assert env["OPENAI_API_KEY"] == "model-key-workers-still-need"
+    assert env["HERMES_RUNTIME_MARKER"] == "keep-hermes-env"
+    assert env["HERMES_KANBAN_TASK"] == task_id
+
+
 def test_init_creates_expected_tables(kanban_home):
     with kb.connect() as conn:
         rows = conn.execute(
