@@ -941,6 +941,83 @@ def test_cli_gc_workspace_archive_retention_flag(kanban_home):
     assert not archived.exists()
 
 
+def test_cli_gc_archives_nonempty_archived_task_workspace(kanban_home):
+    """gc must archive (not delete) a non-empty workspace of an archived
+    task — same deliverable-preservation policy as task completion — and
+    the fresh archive must survive the retention sweep in the SAME run
+    even when the workspace content is older than the window."""
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="archived with deliverable")
+        task = kb.get_task(conn, tid)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, tid, ws)
+        (ws / "brief.md").write_text("deliverable\n", encoding="utf-8")
+        kb.archive_task(conn, tid)
+    finally:
+        conn.close()
+    # Content predates the retention window (never-completed task, so no
+    # completed_at either): only the archival-time mtime stamp protects it.
+    past = time.time() - 45 * 24 * 3600
+    os.utime(ws, (past, past))
+
+    out = run_slash("gc")
+
+    assert "1 workspace(s) archived to artifacts/" in out
+    assert "0 archived workspace dir(s) removed" in out
+    assert not ws.exists()
+    archived_dir = kb.workspaces_root().parent / "artifacts" / tid
+    assert (archived_dir / "brief.md").read_text(encoding="utf-8") == "deliverable\n"
+    conn = kb.connect()
+    try:
+        evts = [
+            e for e in kb.list_events(conn, tid)
+            if e.kind == "workspace_archived"
+        ]
+    finally:
+        conn.close()
+    assert len(evts) == 1
+    assert evts[0].payload.get("gc") is True
+    assert evts[0].payload["to"] == str(archived_dir)
+
+
+def test_cli_gc_dry_run_previews_archived_task_archival(kanban_home):
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="preview")
+        task = kb.get_task(conn, tid)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, tid, ws)
+        (ws / "keep.md").write_text("x\n", encoding="utf-8")
+        kb.archive_task(conn, tid)
+    finally:
+        conn.close()
+
+    out = run_slash("gc --dry-run")
+
+    assert "1 workspace(s) archived to artifacts/" in out
+    assert "would archive" in out
+    assert (ws / "keep.md").exists(), "--dry-run must not move anything"
+
+
+def test_cli_gc_still_removes_empty_archived_task_workspace(kanban_home):
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="empty ws")
+        task = kb.get_task(conn, tid)
+        ws = kb.resolve_workspace(task)  # created empty
+        kb.set_workspace_path(conn, tid, ws)
+        kb.archive_task(conn, tid)
+    finally:
+        conn.close()
+
+    out = run_slash("gc")
+
+    assert "GC complete: 1 workspace(s)," in out
+    assert "0 workspace(s) archived" in out
+    assert not ws.exists()
+
+
 # ---------------------------------------------------------------------------
 # run_slash parity — every verb returns a sensible, non-crashy string
 # ---------------------------------------------------------------------------

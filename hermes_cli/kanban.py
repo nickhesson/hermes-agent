@@ -2718,12 +2718,14 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
 
 
 def _cmd_gc(args: argparse.Namespace) -> int:
-    """Remove scratch workspaces of archived tasks, prune old events,
-    delete old worker logs, and sweep expired archived-workspace dirs."""
+    """Archive-or-remove scratch workspaces of archived tasks, prune old
+    events, delete old worker logs, and sweep expired archived-workspace
+    dirs."""
     import shutil
     dry_run = bool(getattr(args, "dry_run", False))
     scratch_root = kb.workspaces_root()
     removed_ws = 0
+    archived_ws: list[tuple[str, Path, Path]] = []
     with kb.connect_closing() as conn:
         rows = conn.execute(
             "SELECT id, workspace_kind, workspace_path FROM tasks WHERE status = 'archived'"
@@ -2741,10 +2743,39 @@ def _cmd_gc(args: argparse.Namespace) -> int:
         except ValueError:
             # Safety: never delete outside the scratch root.
             continue
+        if path == scratch_root.resolve():
+            # relative_to accepts the root itself; never treat it as a
+            # task workspace.
+            continue
         if path.exists() and path.is_dir():
-            if not dry_run:
+            if not kb._scratch_dir_is_empty(path):
+                # Same deliverable-preservation policy as task completion
+                # (#33774 follow-up): a non-empty workspace is archived to
+                # the board's artifacts/<task_id>/ dir — the retention
+                # sweep below bounds its lifetime — never hard-deleted.
+                if dry_run:
+                    archived_ws.append((row["id"], path, Path("(dry run)")))
+                else:
+                    archived = kb._archive_scratch_workspace(path, row["id"])
+                    if archived is not None:
+                        archived_ws.append((row["id"], path, archived))
+                    # else: unmanaged path or archive failure — left in
+                    # place, _archive_scratch_workspace already logged.
+            elif not dry_run:
                 shutil.rmtree(path, ignore_errors=True)
-            removed_ws += 1
+                removed_ws += 1
+            else:
+                removed_ws += 1
+    if archived_ws and not dry_run:
+        # Audit trail: same workspace_archived event the completion-time
+        # archival writes, so `hermes kanban show` explains the move.
+        with kb.connect_closing() as conn:
+            with kb.write_txn(conn):
+                for task_id, src, dst in archived_ws:
+                    kb._append_event(
+                        conn, task_id, "workspace_archived",
+                        {"from": str(src), "to": str(dst), "gc": True},
+                    )
 
     event_days = getattr(args, "event_retention_days", 30)
     log_days = getattr(args, "log_retention_days", 30)
@@ -2764,9 +2795,15 @@ def _cmd_gc(args: argparse.Namespace) -> int:
     )
     suffix = " (dry run — nothing deleted)" if dry_run else ""
     print(f"GC complete: {removed_ws} workspace(s), "
+          f"{len(archived_ws)} workspace(s) archived to artifacts/, "
           f"{removed_events} event row(s), {removed_logs} log file(s), "
           f"{len(archive_summary['removed'])} archived workspace dir(s) removed"
           f"{suffix}")
+    for task_id, src, dst in archived_ws:
+        if dry_run:
+            print(f"  would archive {src} (task {task_id})")
+        else:
+            print(f"  archived {src} -> {dst} (task {task_id})")
     for entry in archive_summary["removed"]:
         verb = "would remove" if dry_run else "removed"
         print(f"  {verb} {entry['path']} "

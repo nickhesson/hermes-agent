@@ -4432,6 +4432,16 @@ def _archive_scratch_workspace(wp: Path, task_id: str) -> Optional[Path]:
             # copy first, delete the source only after the copy landed.
             shutil.copytree(str(wp), str(final), dirs_exist_ok=True)
             shutil.rmtree(wp, ignore_errors=True)
+        # Fresh retention clock: rename keeps the workspace's own mtime,
+        # which may already be past the retention window (a long-idle
+        # workspace archived by `kanban gc` for a never-completed task
+        # has no completed_at either) — gc_archived_workspaces would
+        # sweep it in the same run. Archival time IS the age the sweep
+        # should measure from.
+        try:
+            os.utime(final, None)
+        except OSError:
+            pass
         return final
     except Exception:
         _log.warning(
