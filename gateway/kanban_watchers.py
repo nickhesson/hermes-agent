@@ -107,6 +107,61 @@ def _release_singleton_lock(handle) -> None:
         pass
 
 
+# Fixed cadence for the workspace-archive retention sweep run by the
+# dispatcher loop: once per day, first sweep on the first tick after boot.
+WORKSPACE_ARCHIVE_GC_INTERVAL_SECONDS = 24 * 3600
+
+
+def _workspace_archive_gc_sweep(
+    kb_module, retention_days: int,
+) -> "list[tuple[str, dict]]":
+    """One retention sweep of every board's ``artifacts/`` dir.
+
+    Synchronous — the dispatcher loop calls it via ``asyncio.to_thread``.
+    Delegates all eligibility + containment rules (terminal task, older
+    than the retention window, strict descendant of a managed artifacts
+    root) to ``kanban_db.gc_archived_workspaces``, which also writes the
+    per-deletion manifest lines and task events. Returns ``(slug,
+    summary)`` pairs; a failure on one board never blocks the sweep of
+    the others.
+    """
+    try:
+        boards = kb_module.list_boards(include_archived=False)
+    except Exception:
+        boards = [kb_module.read_board_metadata(kb_module.DEFAULT_BOARD)]
+    out: "list[tuple[str, dict]]" = []
+    for b in boards:
+        slug = b.get("slug") or kb_module.DEFAULT_BOARD
+        conn = None
+        try:
+            conn = kb_module.connect(board=slug)
+            summary = kb_module.gc_archived_workspaces(
+                conn,
+                older_than_seconds=retention_days * 24 * 3600,
+                board=slug,
+            )
+            out.append((slug, summary))
+        except (sqlite3.Error, kb_module.KanbanDbCorruptError) as exc:
+            # A corrupt/unopenable board DB is already quarantined and
+            # alerted by the dispatcher tick — one quiet line here, no
+            # traceback (the corrupt-board handling promises a clean log).
+            logger.warning(
+                "kanban gc: workspace-archive sweep skipped on board %s (%s)",
+                slug, exc,
+            )
+        except Exception:
+            logger.exception(
+                "kanban gc: workspace-archive sweep failed on board %s", slug,
+            )
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return out
+
+
 class GatewayKanbanWatchersMixin:
     """Kanban watcher / notifier / dispatcher loops for GatewayRunner."""
 
@@ -828,6 +883,34 @@ class GatewayKanbanWatchersMixin:
                         max_in_progress_per_profile,
                     )
 
+        # Read kanban.workspace_archive_retention_days — retention for
+        # archived scratch workspaces under each board's artifacts/ dir.
+        # _archive_scratch_workspace preserves worker deliverables on task
+        # completion; without a sweep those dirs grow without bound. The
+        # dispatcher (already the singleton via the lock above, so sweeps
+        # never run concurrently across gateways) runs one sweep per
+        # WORKSPACE_ARCHIVE_GC_INTERVAL_SECONDS, first on the first tick
+        # after boot. <= 0 disables the sweep.
+        raw_retention = kanban_cfg.get(
+            "workspace_archive_retention_days",
+            _kb.WORKSPACE_ARCHIVE_RETENTION_DAYS_DEFAULT,
+        )
+        try:
+            gc_retention_days = int(raw_retention)
+        except (TypeError, ValueError):
+            logger.warning(
+                "kanban dispatcher: invalid kanban.workspace_archive_retention_days=%r; "
+                "using default %d",
+                raw_retention,
+                _kb.WORKSPACE_ARCHIVE_RETENTION_DAYS_DEFAULT,
+            )
+            gc_retention_days = _kb.WORKSPACE_ARCHIVE_RETENTION_DAYS_DEFAULT
+        if gc_retention_days <= 0:
+            logger.info(
+                "kanban dispatcher: workspace-archive retention sweep disabled "
+                "(kanban.workspace_archive_retention_days=%d)", gc_retention_days,
+            )
+
         # Initial delay so the gateway finishes wiring adapters before the
         # dispatcher spawns workers (those workers may hit gateway notify
         # subscriptions etc.). Matches the notifier watcher's delay.
@@ -839,6 +922,7 @@ class GatewayKanbanWatchersMixin:
         HEALTH_WINDOW = 6
         bad_ticks = 0
         last_warn_at = 0
+        last_workspace_gc_monotonic: Optional[float] = None
         # Avoid hot-looping corrupt-looking board DBs, but do not suppress
         # same-fingerprint retries forever: transient WAL/open races can
         # surface as "database disk image is malformed" for one tick.
@@ -1166,6 +1250,30 @@ class GatewayKanbanWatchersMixin:
                             bad_ticks,
                         )
                         last_warn_at = now
+                # Daily retention sweep of every board's archived workspace
+                # dirs (artifacts/<task_id>/). Timer advances even when the
+                # sweep raises, so one bad board DB cannot turn this into an
+                # every-tick retry storm.
+                if gc_retention_days > 0 and (
+                    last_workspace_gc_monotonic is None
+                    or time.monotonic() - last_workspace_gc_monotonic
+                    >= WORKSPACE_ARCHIVE_GC_INTERVAL_SECONDS
+                ):
+                    last_workspace_gc_monotonic = time.monotonic()
+                    swept = await asyncio.to_thread(
+                        _workspace_archive_gc_sweep, _kb, gc_retention_days,
+                    )
+                    for slug, summary in swept:
+                        if summary.get("removed"):
+                            logger.info(
+                                "kanban gc [%s]: removed %d expired archived "
+                                "workspace dir(s) (kept=%d skipped=%d errors=%d)",
+                                slug,
+                                len(summary["removed"]),
+                                summary.get("kept", 0),
+                                summary.get("skipped", 0),
+                                summary.get("errors", 0),
+                            )
             except asyncio.CancelledError:
                 logger.debug("kanban dispatcher: cancelled")
                 _release_singleton_lock(self._kanban_dispatcher_lock_handle)

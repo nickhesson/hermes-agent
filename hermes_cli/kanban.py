@@ -852,12 +852,19 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
 
     # --- gc ---
     p_gc = sub.add_parser(
-        "gc", help="Garbage-collect archived-task workspaces, old events, and old logs",
+        "gc", help="Garbage-collect archived-task workspaces, old events, old logs, "
+                   "and expired workspace archives under the board's artifacts/ dir",
     )
     p_gc.add_argument("--event-retention-days", type=int, default=30,
                       help="Delete task_events older than N days for terminal tasks (default: 30)")
     p_gc.add_argument("--log-retention-days", type=int, default=30,
                       help="Delete worker log files older than N days (default: 30)")
+    p_gc.add_argument("--workspace-archive-retention-days", type=int,
+                      default=kb.WORKSPACE_ARCHIVE_RETENTION_DAYS_DEFAULT,
+                      help="Delete archived workspace dirs (artifacts/<task_id>/) of "
+                           "terminal tasks older than N days (default: %(default)s)")
+    p_gc.add_argument("--dry-run", action="store_true",
+                      help="Report what every phase would delete without deleting anything")
 
     kanban_parser.set_defaults(_kanban_parser=kanban_parser)
     return kanban_parser
@@ -2711,9 +2718,10 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
 
 
 def _cmd_gc(args: argparse.Namespace) -> int:
-    """Remove scratch workspaces of archived tasks, prune old events, and
-    delete old worker logs."""
+    """Remove scratch workspaces of archived tasks, prune old events,
+    delete old worker logs, and sweep expired archived-workspace dirs."""
     import shutil
+    dry_run = bool(getattr(args, "dry_run", False))
     scratch_root = kb.workspaces_root()
     removed_ws = 0
     with kb.connect_closing() as conn:
@@ -2734,20 +2742,36 @@ def _cmd_gc(args: argparse.Namespace) -> int:
             # Safety: never delete outside the scratch root.
             continue
         if path.exists() and path.is_dir():
-            shutil.rmtree(path, ignore_errors=True)
+            if not dry_run:
+                shutil.rmtree(path, ignore_errors=True)
             removed_ws += 1
 
     event_days = getattr(args, "event_retention_days", 30)
     log_days = getattr(args, "log_retention_days", 30)
+    archive_days = getattr(
+        args, "workspace_archive_retention_days",
+        kb.WORKSPACE_ARCHIVE_RETENTION_DAYS_DEFAULT,
+    )
     with kb.connect_closing() as conn:
         removed_events = kb.gc_events(
-            conn, older_than_seconds=event_days * 24 * 3600,
+            conn, older_than_seconds=event_days * 24 * 3600, dry_run=dry_run,
+        )
+        archive_summary = kb.gc_archived_workspaces(
+            conn, older_than_seconds=archive_days * 24 * 3600, dry_run=dry_run,
         )
     removed_logs = kb.gc_worker_logs(
-        older_than_seconds=log_days * 24 * 3600,
+        older_than_seconds=log_days * 24 * 3600, dry_run=dry_run,
     )
+    suffix = " (dry run — nothing deleted)" if dry_run else ""
     print(f"GC complete: {removed_ws} workspace(s), "
-          f"{removed_events} event row(s), {removed_logs} log file(s) removed")
+          f"{removed_events} event row(s), {removed_logs} log file(s), "
+          f"{len(archive_summary['removed'])} archived workspace dir(s) removed"
+          f"{suffix}")
+    for entry in archive_summary["removed"]:
+        verb = "would remove" if dry_run else "removed"
+        print(f"  {verb} {entry['path']} "
+              f"(task {entry['task_id']}, {entry['status']}, "
+              f"{entry['age_days']}d old, {entry['files']} file(s))")
     return 0
 
 

@@ -886,6 +886,61 @@ def test_cli_gc_reports_counts(kanban_home):
     assert "GC complete" in out
 
 
+def _make_expired_workspace_archive(*, days=45):
+    """Complete a task with a deliverable, then backdate its archive dir
+    and completed_at past the retention window. Returns (task_id, dir)."""
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="old deliverable")
+        task = kb.get_task(conn, tid)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, tid, ws)
+        (ws / "report.md").write_text("findings\n", encoding="utf-8")
+        kb.complete_task(conn, tid, result="ok")
+        archived = kb.workspaces_root().parent / "artifacts" / tid
+        assert archived.is_dir()
+        past = time.time() - days * 24 * 3600
+        os.utime(archived, (past, past))
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET completed_at = ? WHERE id = ?",
+                (int(past), tid),
+            )
+    finally:
+        conn.close()
+    return tid, archived
+
+
+def test_cli_gc_sweeps_expired_workspace_archives(kanban_home):
+    tid, archived = _make_expired_workspace_archive()
+    out = run_slash("gc")
+    assert "1 archived workspace dir(s) removed" in out
+    assert tid in out
+    assert not archived.exists()
+
+
+def test_cli_gc_dry_run_deletes_nothing(kanban_home):
+    tid, archived = _make_expired_workspace_archive()
+    out = run_slash("gc --dry-run")
+    assert "dry run" in out
+    assert "would remove" in out and tid in out
+    assert archived.is_dir(), "--dry-run must not delete anything"
+    # A real run afterwards does delete it.
+    out = run_slash("gc")
+    assert "1 archived workspace dir(s) removed" in out
+    assert not archived.exists()
+
+
+def test_cli_gc_workspace_archive_retention_flag(kanban_home):
+    tid, archived = _make_expired_workspace_archive(days=10)
+    out = run_slash("gc")  # default 30-day window keeps it
+    assert "0 archived workspace dir(s) removed" in out
+    assert archived.is_dir()
+    out = run_slash("gc --workspace-archive-retention-days 7")
+    assert "1 archived workspace dir(s) removed" in out
+    assert not archived.exists()
+
+
 # ---------------------------------------------------------------------------
 # run_slash parity — every verb returns a sensible, non-crashy string
 # ---------------------------------------------------------------------------
@@ -3697,8 +3752,10 @@ def test_gateway_dispatcher_disables_corrupt_board_without_traceback(
     # skips the dispatch connect because the corrupt board fingerprint is
     # disabled, but the ready/review probes still each connect. PR f55d94a1e
     # added the review-column probe alongside the existing ready-column
-    # probe, bumping this from 3 → 5.
-    assert calls["connect"] == 5
+    # probe, bumping this from 3 → 5. The workspace-archive retention sweep
+    # (daily, first run on the first tick) adds one more connect — its
+    # corrupt-DB failure must stay a quiet warning, hence 5 → 6.
+    assert calls["connect"] == 6
 
 
 def test_gateway_dispatcher_retries_corrupt_board_after_quarantine(

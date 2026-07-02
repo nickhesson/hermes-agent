@@ -4356,6 +4356,45 @@ def _workspace_archive_target(wp: Path, task_id: str) -> Optional[Path]:
     return root.parent / "artifacts" / task_id
 
 
+def _managed_artifacts_roots() -> list[Path]:
+    """Enumerate the archive roots paired with the managed workspaces roots.
+
+    :func:`_archive_scratch_workspace` writes to ``<workspaces root>.parent
+    / "artifacts"`` — this is the same derivation, so the retention sweep
+    (:func:`gc_archived_workspaces`) can only ever delete where the
+    archiver can write.
+    """
+    roots: list[Path] = []
+    for ws_root in _managed_scratch_roots():
+        try:
+            roots.append((ws_root.parent / "artifacts").resolve(strict=False))
+        except OSError:
+            continue
+    return roots
+
+
+def _managed_artifacts_root_for(p: Path) -> Optional[Path]:
+    """Return the managed artifacts root that strictly contains *p*, else None.
+
+    Same strict-descendancy discipline as :func:`_managed_scratch_root_for`:
+    a path equal to an artifacts root itself is NOT contained — deleting
+    the root would wipe every task's archived deliverables at once.
+    """
+    try:
+        p_abs = p.resolve(strict=False)
+    except OSError:
+        return None
+    for root in _managed_artifacts_roots():
+        if p_abs == root:
+            continue
+        try:
+            if p_abs.is_relative_to(root):
+                return root
+        except ValueError:
+            continue
+    return None
+
+
 def _scratch_dir_is_empty(wp: Path) -> bool:
     """True when *wp* has no entries (or is unreadable/missing)."""
     try:
@@ -8683,12 +8722,20 @@ def rewind_notify_cursor(
 
 def gc_events(
     conn: sqlite3.Connection, *, older_than_seconds: int = 30 * 24 * 3600,
+    dry_run: bool = False,
 ) -> int:
     """Delete task_events rows older than ``older_than_seconds`` for tasks
     in a terminal state (``done`` or ``archived``). Returns the number of
     rows deleted. Running / ready / blocked tasks keep their full event
-    history."""
+    history. ``dry_run`` counts the matching rows without deleting."""
     cutoff = int(time.time()) - int(older_than_seconds)
+    if dry_run:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM task_events WHERE created_at < ? AND task_id IN "
+            "(SELECT id FROM tasks WHERE status IN ('done', 'archived'))",
+            (cutoff,),
+        ).fetchone()
+        return int(row["n"] or 0)
     with write_txn(conn):
         cur = conn.execute(
             "DELETE FROM task_events WHERE created_at < ? AND task_id IN "
@@ -8701,12 +8748,14 @@ def gc_events(
 def gc_worker_logs(
     *, older_than_seconds: int = 30 * 24 * 3600,
     board: Optional[str] = None,
+    dry_run: bool = False,
 ) -> int:
     """Delete worker log files older than ``older_than_seconds``. Returns
     the number of files removed. Kept separate from ``gc_events`` because
     log files live on disk, not in SQLite. Scoped to ``board`` (defaults
     to the active board) — per-board isolation means deleting logs from
-    board A cannot touch board B's logs."""
+    board A cannot touch board B's logs. ``dry_run`` counts the matching
+    files without deleting."""
     log_dir = worker_logs_dir(board=board)
     if not log_dir.exists():
         return 0
@@ -8715,11 +8764,202 @@ def gc_worker_logs(
     for p in log_dir.iterdir():
         try:
             if p.is_file() and p.stat().st_mtime < cutoff:
-                p.unlink()
+                if not dry_run:
+                    p.unlink()
                 removed += 1
         except OSError:
             continue
     return removed
+
+
+# Default retention for archived scratch workspaces under the board's
+# ``artifacts/`` dir. Shared by the CLI flag default and the gateway's
+# ``kanban.workspace_archive_retention_days`` config default.
+WORKSPACE_ARCHIVE_RETENTION_DAYS_DEFAULT = 30
+
+# Statuses whose archived workspaces are eligible for the retention sweep.
+# Same terminal set as gc_events; 'failed'/'cancelled' are included for
+# parity with the active-children queries should those statuses ever land.
+_GC_TERMINAL_STATUSES = ("done", "archived", "failed", "cancelled")
+
+
+def gc_archived_workspaces(
+    conn: sqlite3.Connection,
+    *,
+    older_than_seconds: int = WORKSPACE_ARCHIVE_RETENTION_DAYS_DEFAULT * 24 * 3600,
+    board: Optional[str] = None,
+    dry_run: bool = False,
+) -> dict:
+    """Delete expired archived-workspace dirs under the board's ``artifacts/``.
+
+    :func:`_archive_scratch_workspace` preserves worker deliverables by
+    moving a completed task's scratch dir to ``<board>/artifacts/<task_id>/``
+    — which then grows without bound. This sweep bounds it. A dir is
+    deleted only when ALL of the following hold:
+
+    * its name maps to a task in this board's DB (collision-suffixed
+      archives like ``<task_id>-1`` map back to their task id) whose
+      status is terminal — unknown dirs are never deleted;
+    * it is older than ``older_than_seconds``, where age is measured from
+      the NEWEST of the dir's mtime and the task's ``completed_at``, so a
+      freshly archived dir of a long-done task is kept a full retention
+      window;
+    * it is a real directory (never a symlink) that is a direct child of
+      this board's artifacts root AND a strict descendant of a managed
+      artifacts root per :func:`_managed_artifacts_root_for` — the same
+      containment discipline as :func:`_is_managed_scratch_path`, so the
+      sweep can never ``rmtree`` outside Hermes-managed storage.
+
+    Every deletion is recorded three ways: a log line, a JSON line
+    appended to ``<artifacts_root>/gc-manifest.jsonl`` (ts, board,
+    task_id, status, path, age_days, files, bytes), and a
+    ``workspace_archive_gc`` task event — so what was deleted stays
+    auditable after the dir is gone.
+
+    ``dry_run`` lists would-be deletions in ``removed`` without touching
+    disk, the manifest, or the event log.
+
+    Returns ``{"removed": [entry, ...], "kept": int, "skipped": int,
+    "errors": int}`` — ``kept`` counts dirs retained on purpose (active
+    task or inside the retention window), ``skipped`` counts dirs the
+    sweep refuses to attribute or touch (unknown names, symlinks, stray
+    files, containment failures).
+    """
+    import shutil
+
+    summary: dict = {"removed": [], "kept": 0, "skipped": 0, "errors": 0}
+    slug = _normalize_board_slug(board) or get_current_board()
+    artifacts_root = workspaces_root(slug).parent / "artifacts"
+    try:
+        root_abs = artifacts_root.resolve(strict=False)
+        if not artifacts_root.is_dir():
+            return summary
+        entries = sorted(artifacts_root.iterdir())
+    except OSError:
+        return summary
+    now = int(time.time())
+    cutoff = now - int(older_than_seconds)
+    manifest_path = artifacts_root / "gc-manifest.jsonl"
+    gc_events_to_record: list[tuple[str, dict]] = []
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                # Stray files and symlinks are never swept — rmtree through
+                # a symlink could escape the root. The manifest file itself
+                # lives here too; don't count it as a skip.
+                if entry.name != manifest_path.name:
+                    summary["skipped"] += 1
+                continue
+        except OSError:
+            summary["errors"] += 1
+            continue
+        task_id = entry.name
+        row = conn.execute(
+            "SELECT status, completed_at FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if row is None:
+            m = re.fullmatch(r"(?P<tid>.+)-\d+", entry.name)
+            if m:
+                task_id = m.group("tid")
+                row = conn.execute(
+                    "SELECT status, completed_at FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+        if row is None:
+            summary["skipped"] += 1
+            continue
+        if row["status"] not in _GC_TERMINAL_STATUSES:
+            summary["kept"] += 1
+            continue
+        try:
+            dir_mtime = int(entry.stat().st_mtime)
+        except OSError:
+            summary["errors"] += 1
+            continue
+        newest = max(dir_mtime, int(row["completed_at"] or 0))
+        if newest >= cutoff:
+            summary["kept"] += 1
+            continue
+        try:
+            entry_abs = entry.resolve(strict=False)
+        except OSError:
+            summary["errors"] += 1
+            continue
+        if entry_abs.parent != root_abs or _managed_artifacts_root_for(entry_abs) is None:
+            _log.warning(
+                "kanban gc: refusing to remove %s — outside the managed "
+                "artifacts root", entry,
+            )
+            summary["skipped"] += 1
+            continue
+        files = size = 0
+        try:
+            for f in entry_abs.rglob("*"):
+                try:
+                    if f.is_file() and not f.is_symlink():
+                        files += 1
+                        size += f.stat().st_size
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        record = {
+            "ts": now,
+            "board": slug,
+            "task_id": task_id,
+            "status": row["status"],
+            "path": str(entry_abs),
+            "age_days": round((now - newest) / 86400, 1),
+            "files": files,
+            "bytes": size,
+        }
+        if dry_run:
+            summary["removed"].append(record)
+            continue
+        try:
+            shutil.rmtree(entry_abs)
+        except OSError:
+            _log.warning(
+                "kanban gc: failed to remove archived workspace %s",
+                entry_abs, exc_info=True,
+            )
+            summary["errors"] += 1
+            continue
+        summary["removed"].append(record)
+        gc_events_to_record.append((task_id, record))
+        _log.info(
+            "kanban gc [%s]: removed archived workspace %s "
+            "(task %s, %s, %.1f days old, %d files, %d bytes)",
+            slug, entry_abs, task_id, row["status"],
+            record["age_days"], files, size,
+        )
+        try:
+            with open(manifest_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        except OSError:
+            _log.warning(
+                "kanban gc: could not append deletion record to %s",
+                manifest_path, exc_info=True,
+            )
+    if gc_events_to_record:
+        try:
+            with write_txn(conn):
+                for tid, record in gc_events_to_record:
+                    _append_event(
+                        conn, tid, "workspace_archive_gc",
+                        {
+                            "path": record["path"],
+                            "age_days": record["age_days"],
+                            "files": record["files"],
+                            "bytes": record["bytes"],
+                        },
+                    )
+        except sqlite3.Error:
+            _log.warning(
+                "kanban gc: could not record workspace_archive_gc events",
+                exc_info=True,
+            )
+    return summary
 
 
 # ---------------------------------------------------------------------------
