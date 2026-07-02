@@ -4481,7 +4481,14 @@ def test_detect_crashed_workers_protocol_violation_auto_blocks(kanban_home):
     against small local models (gemma4-e2b q4) where the model writes
     the answer as plain text and the CLI exits rc=0 cleanly.
     """
-    import hermes_cli.kanban_db as _kb
+    # Reuse the module-level `kb` binding rather than re-importing.
+    # A sibling test file's fixture (isolated_kanban_home in
+    # test_kanban_cli_dispatch_passthrough.py) deletes hermes_cli.* from
+    # sys.modules mid-suite; a fresh `import ... as _kb` here would bind to
+    # a *different* module object than `kb` (module-level import at the top
+    # of this file), splitting the `_recent_worker_exits` global between
+    # the two and causing _classify_worker_exit to see it as empty.
+    _kb = kb
     conn = kb.connect()
     try:
         tid = kb.create_task(conn, title="quiet", assignee="worker")
