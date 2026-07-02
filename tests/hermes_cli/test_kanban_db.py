@@ -2525,6 +2525,189 @@ def test_dir_child_completion_unblocks_deferred_scratch_parent(kanban_home, tmp_
     assert child_dir.exists(), "Non-scratch 'dir' child workspace is never deleted"
 
 
+# ---------------------------------------------------------------------------
+# Deliverable preservation: workspace archival + artifact claim verification
+# ---------------------------------------------------------------------------
+#
+# Regression suite for completed tasks whose comments cited artifact paths
+# under workspaces/<task_id>/ that were rmtree'd minutes later (observed
+# 2026-07-01 on the jax-noah-studio board: t_dd9720a3 / t_59e561e5).
+
+def _default_board_artifacts_root():
+    return kb.workspaces_root().parent / "artifacts"
+
+
+def test_complete_archives_nonempty_scratch_workspace(kanban_home):
+    """Files a worker leaves in its scratch workspace survive completion:
+    the dir is archived to the board's artifacts/<task_id>/ dir and the
+    completed event / run metadata reference the archived paths."""
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="deliverable")
+        task = kb.get_task(conn, t)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, t, ws)
+        deliverable = ws / "report.md"
+        deliverable.write_text("findings\n", encoding="utf-8")
+        (ws / "sub").mkdir()
+        (ws / "sub" / "data.csv").write_text("a,b\n", encoding="utf-8")
+
+        kb.complete_task(
+            conn, t, summary="wrote the report",
+            metadata={"artifacts": [str(deliverable)]},
+        )
+
+        archived = _default_board_artifacts_root() / t
+        assert not ws.exists(), "live scratch dir is still removed"
+        assert (archived / "report.md").read_text(encoding="utf-8") == "findings\n"
+        assert (archived / "sub" / "data.csv").exists(), (
+            "the whole workspace tree is preserved, not just claimed artifacts"
+        )
+
+        # The recorded paths must point at locations that still exist.
+        events = kb.list_events(conn, t)
+        completed = [e for e in events if e.kind == "completed"]
+        assert len(completed) == 1
+        payload = completed[0].payload or {}
+        assert payload.get("artifacts") == [str(archived / "report.md")]
+        assert payload.get("workspace_archived_to") == str(archived)
+        run = kb.latest_run(conn, t)
+        assert run.metadata.get("artifacts") == [str(archived / "report.md")]
+        assert Path(run.metadata["artifacts"][0]).is_file()
+
+
+def test_complete_blocked_when_claimed_artifact_missing(kanban_home, tmp_path):
+    """A completion claiming a deliverable path that was never written is
+    rejected before any state change, with an auditable event."""
+    ghost = tmp_path / "never-written.pdf"
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="false-write")
+        before = kb.get_task(conn, t).status
+
+        with pytest.raises(kb.MissingArtifactsError) as exc_info:
+            kb.complete_task(
+                conn, t, summary="claims a ghost",
+                metadata={"artifacts": [str(ghost)]},
+            )
+        assert exc_info.value.missing == [str(ghost)]
+
+        task = kb.get_task(conn, t)
+        assert task.status == before, "rejected completion must not mutate the task"
+        blocked = [
+            e for e in kb.list_events(conn, t)
+            if e.kind == "completion_blocked_missing_artifacts"
+        ]
+        assert len(blocked) == 1
+        assert blocked[0].payload["missing_artifacts"] == [str(ghost)]
+
+        # Writing the file for real unblocks the retry.
+        ghost.write_bytes(b"%PDF-real")
+        assert kb.complete_task(
+            conn, t, summary="real now",
+            metadata={"artifacts": [str(ghost)]},
+        )
+
+
+def test_relative_artifact_claim_resolves_against_workspace(kanban_home):
+    """A relative artifacts claim resolves against the task workspace and
+    is rewritten to the archived absolute path on completion."""
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="relative-claim")
+        task = kb.get_task(conn, t)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, t, ws)
+        (ws / "summary.md").write_text("done\n", encoding="utf-8")
+
+        kb.complete_task(
+            conn, t, summary="ok",
+            metadata={"artifacts": ["summary.md"]},
+        )
+
+        archived = _default_board_artifacts_root() / t
+        run = kb.latest_run(conn, t)
+        assert run.metadata.get("artifacts") == [str(archived / "summary.md")]
+        assert (archived / "summary.md").is_file()
+
+
+def test_deferred_parent_archive_preserves_files(kanban_home):
+    """The deferred parent sweep (#33774) archives a non-empty parent
+    workspace instead of deleting it once the last child completes."""
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent")
+        child = kb.create_task(conn, title="child")
+        kb.link_tasks(conn, parent, child)
+        p_task = kb.get_task(conn, parent)
+        parent_ws = kb.resolve_workspace(p_task)
+        kb.set_workspace_path(conn, parent, parent_ws)
+        handoff = parent_ws / "handoff.json"
+        handoff.write_text("{}", encoding="utf-8")
+
+        kb.complete_task(conn, parent, result="handoff written")
+        assert parent_ws.exists(), "deferred while child active"
+        assert handoff.exists()
+
+        kb.complete_task(conn, child, result="consumed handoff")
+
+        archived = _default_board_artifacts_root() / parent
+        assert not parent_ws.exists(), "parent scratch dir swept after last child"
+        assert (archived / "handoff.json").is_file(), (
+            "deferred sweep must archive, not delete, a non-empty workspace"
+        )
+        deferred_events = [
+            e for e in kb.list_events(conn, parent)
+            if e.kind == "workspace_archived"
+        ]
+        assert len(deferred_events) == 1
+        assert deferred_events[0].payload["to"] == str(archived)
+        assert deferred_events[0].payload.get("deferred") is True
+
+
+def test_artifact_claim_accepted_from_archived_workspace(kanban_home):
+    """Retry edge: if the workspace was already archived (mid-completion
+    crash), a claim naming the original path still verifies against the
+    archived copy and is remapped to it."""
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="retry-after-archive")
+        task = kb.get_task(conn, t)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, t, ws)
+        original = ws / "result.txt"
+        original.write_text("v1\n", encoding="utf-8")
+
+        # Simulate a prior attempt that archived the dir but failed to
+        # commit the completion.
+        archived = _default_board_artifacts_root() / t
+        archived.parent.mkdir(parents=True, exist_ok=True)
+        ws.rename(archived)
+
+        assert kb.complete_task(
+            conn, t, summary="retry",
+            metadata={"artifacts": [str(original)]},
+        )
+        run = kb.latest_run(conn, t)
+        assert run.metadata.get("artifacts") == [str(archived / "result.txt")]
+
+
+def test_workspace_archive_collision_gets_suffix(kanban_home):
+    """A pre-existing archive dir for the task id is never clobbered —
+    the new archive lands at a suffixed sibling."""
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="collide")
+        task = kb.get_task(conn, t)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, t, ws)
+        (ws / "new.txt").write_text("new\n", encoding="utf-8")
+
+        stale = _default_board_artifacts_root() / t
+        stale.mkdir(parents=True)
+        (stale / "old.txt").write_text("old\n", encoding="utf-8")
+
+        kb.complete_task(conn, t, result="ok")
+
+        assert (stale / "old.txt").read_text(encoding="utf-8") == "old\n"
+        suffixed = _default_board_artifacts_root() / f"{t}-1"
+        assert (suffixed / "new.txt").read_text(encoding="utf-8") == "new\n"
+
+
 def test_is_managed_scratch_path_accepts_per_board_workspaces(kanban_home, tmp_path):
     """Per-board scratch dirs under ``<kanban_home>/kanban/boards/<slug>/workspaces`` are managed."""
     board_scratch = kanban_home / "kanban" / "boards" / "my-board" / "workspaces" / "task-1"

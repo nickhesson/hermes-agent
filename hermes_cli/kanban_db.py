@@ -2477,8 +2477,8 @@ def create_task(
     # Resolve workspace_path from board-level default_workdir when the
     # caller did not specify one explicitly. Board defaults represent
     # persistent project checkouts, so only persistent workspace kinds may
-    # inherit them. Scratch workspaces are auto-deleted on completion and
-    # must stay under the per-board scratch root created by
+    # inherit them. Scratch workspaces are archived-or-deleted on completion
+    # and must stay under the per-board scratch root created by
     # ``resolve_workspace``; inheriting ``default_workdir`` for a scratch
     # task would point cleanup at the user's source tree (#28818). The
     # containment guard in ``_cleanup_workspace`` is the safety rail, but
@@ -3896,6 +3896,80 @@ class HallucinatedCardsError(ValueError):
         )
 
 
+class MissingArtifactsError(ValueError):
+    """Raised by ``complete_task`` when ``metadata['artifacts']`` claims
+    deliverable paths that do not exist on disk.
+
+    The missing list is attached as ``.missing`` for callers that want
+    structured access. Kept as ``ValueError`` subclass so existing
+    tool-error handlers treat it as a recoverable user error.
+    """
+
+    def __init__(self, missing: list[str], completing_task_id: str):
+        self.missing = list(missing)
+        self.completing_task_id = completing_task_id
+        super().__init__(
+            f"completion blocked: claimed artifacts that do not exist "
+            f"on disk: {', '.join(missing)}"
+        )
+
+
+def _claimed_artifact_paths(metadata: Optional[dict]) -> list[str]:
+    """Extract the cleaned ``metadata['artifacts']`` claim list."""
+    if not isinstance(metadata, dict):
+        return []
+    raw = metadata.get("artifacts")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [str(p).strip() for p in raw if isinstance(p, str) and str(p).strip()]
+
+
+def _resolve_claimed_artifact(
+    raw: str,
+    *,
+    workspace_path: Optional[str],
+    task_id: str,
+    archived_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Resolve one claimed artifact path to an existing file/dir, else None.
+
+    Relative claims resolve against the task's workspace (absolute paths
+    are preferred; a relative claim with no workspace cannot be verified
+    and resolves to None). When the original location is gone because the
+    scratch workspace was already archived (completion retry after a
+    partial failure, or the deferred parent sweep), the archived copy
+    counts — pass ``archived_dir`` for a known archive location,
+    otherwise the deterministic ``_workspace_archive_target`` is probed.
+    """
+    p = Path(raw).expanduser()
+    wp = Path(workspace_path).expanduser() if workspace_path else None
+    if not p.is_absolute():
+        if wp is None:
+            return None
+        p = wp / p
+    try:
+        if p.exists():
+            return p
+    except OSError:
+        return None
+    if wp is None:
+        return None
+    try:
+        rel = p.resolve(strict=False).relative_to(wp.resolve(strict=False))
+    except (ValueError, OSError):
+        return None
+    base = archived_dir if archived_dir is not None else _workspace_archive_target(wp, task_id)
+    if base is None:
+        return None
+    try:
+        candidate = base / rel
+        if candidate.exists():
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
 def complete_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -3927,6 +4001,17 @@ def complete_task(
     ``completion_blocked_hallucination`` event is emitted so the rejected
     attempt is auditable. When all ids verify, they are recorded on the
     ``completed`` event payload.
+
+    ``metadata['artifacts']`` (populated by ``kanban_complete(artifacts=
+    [...])``) is a claim that deliverable files exist. Claims are verified
+    before the write txn: any path that does not exist (after resolving
+    relative claims against the task workspace) blocks the completion
+    with a :class:`MissingArtifactsError` and a
+    ``completion_blocked_missing_artifacts`` event. On success, a
+    non-empty scratch workspace is archived to the board's sibling
+    ``artifacts/<task_id>/`` dir before the completed event is written,
+    and claimed paths are rewritten to their archived locations so the
+    recorded paths outlive workspace cleanup.
 
     After a successful completion, ``summary`` and ``result`` are scanned
     for prose references like ``t_deadbeefcafe`` that do not resolve.
@@ -3962,6 +4047,40 @@ def complete_task(
             raise HallucinatedCardsError(phantom_cards, task_id)
     else:
         verified_cards = []
+
+    # Gate #2: claimed deliverable paths must actually exist on disk.
+    # Workers have been observed completing with artifact paths that were
+    # never written ("Patch validation failed (no files were modified)"
+    # runs still reporting deliverables). Same shape as the created_cards
+    # gate: runs BEFORE the write txn, leaves the task in-flight, and
+    # emits an auditable event on rejection.
+    claimed_artifacts = _claimed_artifact_paths(metadata)
+    ws_path: Optional[str] = None
+    if claimed_artifacts:
+        _ws_row = conn.execute(
+            "SELECT workspace_path FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        ws_path = _ws_row["workspace_path"] if _ws_row else None
+        missing_artifacts = [
+            raw for raw in claimed_artifacts
+            if _resolve_claimed_artifact(
+                raw, workspace_path=ws_path, task_id=task_id,
+            ) is None
+        ]
+        if missing_artifacts:
+            with write_txn(conn):
+                _append_event(
+                    conn, task_id, "completion_blocked_missing_artifacts",
+                    {
+                        "missing_artifacts": missing_artifacts,
+                        "summary_preview": (
+                            (summary or result or "").strip().splitlines()[0][:200]
+                            if (summary or result)
+                            else None
+                        ),
+                    },
+                )
+            raise MissingArtifactsError(missing_artifacts, task_id)
 
     with write_txn(conn):
         if expected_run_id is None:
@@ -4001,6 +4120,44 @@ def complete_task(
             )
         if cur.rowcount != 1:
             return False
+        # Preserve worker deliverables: archive a non-empty scratch
+        # workspace into the board's sibling ``artifacts/`` dir NOW —
+        # before the completed event is written — so the event payload
+        # and run metadata carry paths that survive workspace cleanup.
+        # Skipped while linked children are still active; the deferred
+        # sweep in ``_cleanup_workspace`` archives instead once the last
+        # child completes (#33774).
+        archived_ws: Optional[Path] = None
+        _ws_row = conn.execute(
+            "SELECT workspace_kind, workspace_path FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        ws_path = _ws_row["workspace_path"] if _ws_row else None
+        if _ws_row and _ws_row["workspace_kind"] == "scratch" and ws_path:
+            _active_children = conn.execute(
+                "SELECT 1 FROM task_links l "
+                "JOIN tasks t ON t.id = l.child_id "
+                "WHERE l.parent_id = ? AND t.status NOT IN ('done', 'archived', 'failed', 'cancelled') "
+                "LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if not _active_children:
+                archived_ws = _archive_scratch_workspace(Path(ws_path), task_id)
+        # Rewrite claimed artifact paths to their durable locations:
+        # absolutized against the workspace, and remapped into the
+        # archive when the workspace was just moved there.
+        if claimed_artifacts:
+            durable_artifacts: list[str] = []
+            for _raw in claimed_artifacts:
+                _resolved = _resolve_claimed_artifact(
+                    _raw, workspace_path=ws_path, task_id=task_id,
+                    archived_dir=archived_ws,
+                )
+                durable_artifacts.append(
+                    str(_resolved) if _resolved is not None else _raw
+                )
+            metadata = dict(metadata)  # verified dict by the gate above
+            metadata["artifacts"] = durable_artifacts
         run_id = _end_run(
             conn, task_id,
             outcome="completed", status="done",
@@ -4030,6 +4187,8 @@ def complete_task(
         }
         if verified_cards:
             completed_payload["verified_cards"] = verified_cards
+        if archived_ws is not None:
+            completed_payload["workspace_archived_to"] = str(archived_ws)
         # Carry artifact paths in the event payload so the gateway
         # notifier can upload them as native attachments alongside the
         # completion message. Workers pass these via
@@ -4120,10 +4279,14 @@ def _is_managed_scratch_path(p: Path) -> bool:
     real source tree can otherwise pair with ``workspace_kind='scratch'`` and
     cause task completion to delete user data (#28818).
     """
-    try:
-        p_abs = p.resolve(strict=False)
-    except OSError:
-        return False
+    return _managed_scratch_root_for(p) is not None
+
+
+def _managed_scratch_roots() -> list[Path]:
+    """Enumerate the workspaces roots recognized by the containment guard.
+
+    See :func:`_is_managed_scratch_path` for what qualifies as a root.
+    """
     roots: list[Path] = []
     override = os.environ.get("HERMES_KANBAN_WORKSPACES_ROOT", "").strip()
     if override:
@@ -4159,24 +4322,98 @@ def _is_managed_scratch_path(p: Path) -> bool:
                     roots.append((entry / "workspaces").resolve(strict=False))
                 except OSError:
                     continue
-    for root in roots:
+    return roots
+
+
+def _managed_scratch_root_for(p: Path) -> Optional[Path]:
+    """Return the managed workspaces root that strictly contains *p*, else None."""
+    try:
+        p_abs = p.resolve(strict=False)
+    except OSError:
+        return None
+    for root in _managed_scratch_roots():
         if p_abs == root:
             continue
         try:
             if p_abs.is_relative_to(root):
-                return True
+                return root
         except ValueError:
             continue
-    return False
+    return None
+
+
+def _workspace_archive_target(wp: Path, task_id: str) -> Optional[Path]:
+    """Deterministic archive dir for a managed scratch workspace.
+
+    ``<board>/workspaces/<task>`` archives to ``<board>/artifacts/<task_id>``
+    — a sibling of the containing workspaces root, so per-board scratch
+    output lands next to the board's own metadata, and an env-override
+    root archives next to itself. None when *wp* is not managed.
+    """
+    root = _managed_scratch_root_for(wp)
+    if root is None:
+        return None
+    return root.parent / "artifacts" / task_id
+
+
+def _scratch_dir_is_empty(wp: Path) -> bool:
+    """True when *wp* has no entries (or is unreadable/missing)."""
+    try:
+        with os.scandir(wp) as it:
+            return next(it, None) is None
+    except OSError:
+        return True
+
+
+def _archive_scratch_workspace(wp: Path, task_id: str) -> Optional[Path]:
+    """Move a non-empty managed scratch dir into the board's archive dir.
+
+    Returns the final archive path, or None when there is nothing to
+    archive (missing/empty/unmanaged dir) or the move failed. Callers
+    must re-check emptiness before deleting so an archive failure
+    degrades to a leaked workspace, never to data loss.
+    """
+    try:
+        if not wp.is_dir() or _scratch_dir_is_empty(wp):
+            return None
+        target = _workspace_archive_target(wp, task_id)
+        if target is None:
+            return None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        final = target
+        suffix = 1
+        while final.exists():
+            final = target.with_name(f"{target.name}-{suffix}")
+            suffix += 1
+        import shutil
+        try:
+            wp.rename(final)
+        except OSError:
+            # Cross-device rename (override root on another volume):
+            # copy first, delete the source only after the copy landed.
+            shutil.copytree(str(wp), str(final), dirs_exist_ok=True)
+            shutil.rmtree(wp, ignore_errors=True)
+        return final
+    except Exception:
+        _log.warning(
+            "Failed to archive scratch workspace %s for task %s",
+            wp, task_id, exc_info=True,
+        )
+        return None
 
 
 def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
-    """Remove a task's scratch workspace dir and kill its stale tmux session.
+    """Archive-or-remove a task's scratch workspace and kill its stale tmux session.
 
     Called from :func:`complete_task` after the DB transaction commits.
     Best-effort — any error is swallowed so cleanup never blocks task completion.
-    Only ``scratch`` workspaces are removed; ``worktree`` and ``dir`` workspaces
-    are intentionally preserved.
+    Only ``scratch`` workspaces are touched; ``worktree`` and ``dir`` workspaces
+    are intentionally preserved. A non-empty scratch dir is archived to the
+    board's ``artifacts/<task_id>/`` dir (deliverables the worker left there
+    must survive completion); only an empty one is deleted. Usually
+    :func:`complete_task` has already archived the dir by the time this runs —
+    the archive branch here covers the deferred parent sweep and recovery
+    from a mid-completion crash.
     """
     try:
         row = conn.execute(
@@ -4219,8 +4456,25 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             # completion would unconditionally ``shutil.rmtree`` that path
             # and silently delete the user's source data.
             if _is_managed_scratch_path(wp):
-                shutil.rmtree(wp, ignore_errors=True)
-                _log.debug("Removed scratch workspace: %s", wp)
+                archived = _archive_scratch_workspace(wp, task_id)
+                if archived is not None:
+                    _log.info(
+                        "Archived scratch workspace for task %s: %s -> %s",
+                        task_id, wp, archived,
+                    )
+                    with write_txn(conn):
+                        _append_event(
+                            conn, task_id, "workspace_archived",
+                            {"from": str(wp), "to": str(archived)},
+                        )
+                elif not wp.exists() or _scratch_dir_is_empty(wp):
+                    shutil.rmtree(wp, ignore_errors=True)
+                    _log.debug("Removed empty scratch workspace: %s", wp)
+                else:
+                    _log.warning(
+                        "Could not archive scratch workspace for task %s; "
+                        "leaving it in place: %s", task_id, wp,
+                    )
             else:
                 _log.warning(
                     "Refusing to remove out-of-scratch workspace for task %s: %s "
@@ -4269,12 +4523,28 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
             ).fetchone()
             if active:
                 continue  # still has active children
-            # All children done — safe to clean up parent workspace
+            # All children done — archive (non-empty) or remove (empty)
+            # the parent workspace, same policy as _cleanup_workspace.
             import shutil
             wp = Path(row["workspace_path"])
             if wp.is_dir() and _is_managed_scratch_path(wp):
-                shutil.rmtree(wp, ignore_errors=True)
-                _log.debug("Deferred cleanup: removed parent %s scratch workspace: %s", parent_id, wp)
+                archived = _archive_scratch_workspace(wp, parent_id)
+                if archived is not None:
+                    _log.info(
+                        "Deferred cleanup: archived parent %s scratch workspace: %s -> %s",
+                        parent_id, wp, archived,
+                    )
+                    with write_txn(conn):
+                        _append_event(
+                            conn, parent_id, "workspace_archived",
+                            {"from": str(wp), "to": str(archived), "deferred": True},
+                        )
+                elif _scratch_dir_is_empty(wp):
+                    shutil.rmtree(wp, ignore_errors=True)
+                    _log.debug(
+                        "Deferred cleanup: removed empty parent %s scratch workspace: %s",
+                        parent_id, wp,
+                    )
     except Exception:
         pass  # best-effort
 
@@ -4309,10 +4579,11 @@ def _cleanup_worker_tmux(conn: sqlite3.Connection, task_id: str) -> None:
 # First-use tip for scratch workspaces
 # ---------------------------------------------------------------------------
 #
-# Scratch workspaces are intentionally ephemeral — ``_cleanup_workspace``
-# removes them as soon as ``complete_task`` runs.  New users often don't
-# realize that and lose worker output (community report, May 2026).  The
-# behavior is right; the lack of warning is the bug.
+# Scratch workspaces are intentionally ephemeral — on completion a
+# non-empty one is archived to the board's ``artifacts/<task_id>/`` dir
+# and an empty one is deleted.  New users often don't realize the live
+# dir goes away and go looking for worker output at the old path
+# (community report, May 2026), so we still tip on first use.
 #
 # On the FIRST scratch workspace materialization across the whole install
 # we:
@@ -4328,9 +4599,10 @@ def _cleanup_worker_tmux(conn: sqlite3.Connection, task_id: str) -> None:
 _SCRATCH_TIP_SENTINEL_NAME = ".scratch_tip_shown"
 
 _SCRATCH_TIP_MESSAGE = (
-    "scratch workspaces are ephemeral — they're deleted when the task "
-    "completes. Use --workspace worktree: (git worktree) or "
-    "--workspace dir:/abs/path (existing dir) to preserve worker output."
+    "scratch workspaces are ephemeral — when the task completes, files "
+    "left there are archived to the board's artifacts/<task_id>/ dir and "
+    "the live dir is removed. Use --workspace worktree: (git worktree) or "
+    "--workspace dir:/abs/path (existing dir) for a persistent working dir."
 )
 
 
