@@ -981,25 +981,66 @@ def test_ws_events_swallows_cancellation_on_shutdown(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_bulk_status_ready(client):
+def test_bulk_status_ready_blocked_scheduled_refused(client):
+    """SECURITY (adversarial review 2026-07-07): the bulk endpoint runs on
+    the same unauthenticated loopback/cookie dashboard router as the
+    single-task PATCH path and can never assert ``human_approved`` either.
+    It must refuse review/blocked/scheduled -> ready per-id, exactly like
+    ``_update_task_impl`` (see test_patch_block_then_unblock /
+    test_patch_schedule_then_unblock). This replaces a prior version of
+    this test that asserted the bypass succeeded."""
     a = client.post("/api/plugins/kanban/tasks", json={"title": "a"}).json()["task"]
     b = client.post("/api/plugins/kanban/tasks", json={"title": "b"}).json()["task"]
     c2 = client.post("/api/plugins/kanban/tasks", json={"title": "c"}).json()["task"]
-    # Parent-less tasks land in "ready" already; push them to blocked first.
-    for tid in (a["id"], b["id"], c2["id"]):
-        client.patch(f"/api/plugins/kanban/tasks/{tid}",
-                     json={"status": "blocked", "block_reason": "wait"})
+    client.patch(f"/api/plugins/kanban/tasks/{a['id']}",
+                 json={"status": "blocked", "block_reason": "wait"})
+    client.patch(f"/api/plugins/kanban/tasks/{b['id']}",
+                 json={"status": "scheduled", "block_reason": "run tomorrow"})
+    client.patch(f"/api/plugins/kanban/tasks/{c2['id']}",
+                 json={"status": "review"})
 
     r = client.post("/api/plugins/kanban/tasks/bulk",
                     json={"ids": [a["id"], b["id"], c2["id"]], "status": "ready"})
     assert r.status_code == 200
+    results = {row["id"]: row for row in r.json()["results"]}
+    for tid in (a["id"], b["id"], c2["id"]):
+        assert results[tid]["ok"] is False, f"{tid} was promoted without human approval"
+        assert "human approval" in results[tid]["error"].lower()
+
+    # None of them actually moved to ready.
+    board = client.get("/api/plugins/kanban/board").json()
+    ready = next(col for col in board["columns"] if col["name"] == "ready")
+    ready_ids = {t["id"] for t in ready["tasks"]}
+    assert not ready_ids & {a["id"], b["id"], c2["id"]}
+    # And each is still sitting in its pre-bulk-call status.
+    blocked = next(col for col in board["columns"] if col["name"] == "blocked")
+    scheduled = next(col for col in board["columns"] if col["name"] == "scheduled")
+    review = next(col for col in board["columns"] if col["name"] == "review")
+    assert any(t["id"] == a["id"] for t in blocked["tasks"])
+    assert any(t["id"] == b["id"] for t in scheduled["tasks"])
+    assert any(t["id"] == c2["id"] for t in review["tasks"])
+
+
+def test_bulk_status_ready_allowed_transition_still_works(client):
+    """Non-gated bulk ready transitions (e.g. plain drag-drop todo -> ready)
+    must keep working — only review/blocked/scheduled sources are gated."""
+    a = client.post("/api/plugins/kanban/tasks", json={"title": "a"}).json()["task"]
+    b = client.post("/api/plugins/kanban/tasks", json={"title": "b"}).json()["task"]
+    # Freshly created parent-less tasks land in "ready" already; move them to
+    # "todo" first so this exercises an actual todo -> ready bulk transition.
+    for tid in (a["id"], b["id"]):
+        client.patch(f"/api/plugins/kanban/tasks/{tid}", json={"status": "todo"})
+
+    r = client.post("/api/plugins/kanban/tasks/bulk",
+                    json={"ids": [a["id"], b["id"]], "status": "ready"})
+    assert r.status_code == 200
     results = r.json()["results"]
-    assert all(r["ok"] for r in results)
-    # All three are now ready.
+    assert all(row["ok"] for row in results), results
+
     board = client.get("/api/plugins/kanban/board").json()
     ready = next(col for col in board["columns"] if col["name"] == "ready")
     ids = {t["id"] for t in ready["tasks"]}
-    assert {a["id"], b["id"], c2["id"]}.issubset(ids)
+    assert {a["id"], b["id"]}.issubset(ids)
 
 
 def test_bulk_status_done_forwards_completion_summary(client):

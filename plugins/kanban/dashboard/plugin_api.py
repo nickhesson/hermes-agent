@@ -1234,11 +1234,27 @@ def bulk_update(payload: BulkTaskBody, board: Optional[str] = Query(None)):
                     elif s == "blocked":
                         ok = kanban_db.block_task(conn, tid)
                     elif s == "ready":
+                        # SECURITY: mirror the single-task gate in
+                        # ``_update_task_impl`` exactly. This route runs on
+                        # the same unauthenticated loopback/cookie dashboard
+                        # router and can never assert ``human_approved``, so
+                        # review/blocked/scheduled -> ready must be refused
+                        # here too (adversarial review 2026-07-07 found this
+                        # bulk path bypassed the gate the single-task path
+                        # enforces).
                         cur = kanban_db.get_task(conn, tid)
-                        if cur and cur.status in ("blocked", "scheduled"):
-                            ok = kanban_db.unblock_task(conn, tid)
-                        else:
-                            ok = _set_status_direct(conn, tid, "ready")
+                        if cur and cur.status in ("review", "blocked", "scheduled"):
+                            entry.update(
+                                ok=False,
+                                error=(
+                                    "Moving review/blocked/scheduled cards to "
+                                    "'ready' requires a separate human approval "
+                                    "credential"
+                                ),
+                            )
+                            results.append(entry)
+                            continue
+                        ok = _set_status_direct(conn, tid, "ready")
                     elif s == "running":
                         entry.update(
                             ok=False,
