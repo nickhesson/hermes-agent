@@ -825,14 +825,15 @@ def update_task(
     board: Optional[str] = Query(None),
 ):
     # SECURITY: this FastAPI-decorated route deliberately has NO
-    # ``human_approved`` parameter. The dashboard runs on loopback with no
-    # auth, and FastAPI sources any plain bool param from the query string —
-    # so a signature like ``human_approved: bool = False`` would let ANY local
-    # process cross the review/blocked/scheduled→ready human gate via
+    # ``human_approved`` parameter. Dashboard session/cookie authentication is
+    # not the separate human-approval credential, and FastAPI sources any plain
+    # bool param from the query string — so a signature like
+    # ``human_approved: bool = False`` would let a dashboard caller self-assert
+    # approval and cross the review/blocked/scheduled→ready human gate via
     # ``PATCH /api/plugins/kanban/tasks/{id}?human_approved=true`` (found by
-    # adversarial review 2026-07-01). The cookie/loopback dashboard path is
-    # therefore hard-wired to ``human_approved=False`` and can never assert the
-    # gate. Only ``_update_task_impl`` accepts the flag, and only the
+    # adversarial review 2026-07-01). The dashboard path is therefore
+    # hard-wired to ``human_approved=False`` and can never assert the gate.
+    # Only ``_update_task_impl`` accepts the flag, and only the
     # api_server handler — which verified X-Hermes-Human-Approval against
     # API_SERVER_HUMAN_APPROVAL_KEY — calls it with True.
     return _update_task_impl(task_id, payload, board=board, human_approved=False)
@@ -1236,8 +1237,9 @@ def bulk_update(payload: BulkTaskBody, board: Optional[str] = Query(None)):
                     elif s == "ready":
                         # SECURITY: mirror the single-task gate in
                         # ``_update_task_impl`` exactly. This route runs on
-                        # the same unauthenticated loopback/cookie dashboard
-                        # router and can never assert ``human_approved``, so
+                        # the same dashboard router, which does not verify the
+                        # separate human credential and can never assert
+                        # ``human_approved``, so
                         # review/blocked/scheduled -> ready must be refused
                         # here too (adversarial review 2026-07-07 found this
                         # bulk path bypassed the gate the single-task path

@@ -983,8 +983,9 @@ def test_ws_events_swallows_cancellation_on_shutdown(tmp_path, monkeypatch):
 
 def test_bulk_status_ready_blocked_scheduled_refused(client):
     """SECURITY (adversarial review 2026-07-07): the bulk endpoint runs on
-    the same unauthenticated loopback/cookie dashboard router as the
-    single-task PATCH path and can never assert ``human_approved`` either.
+    the same dashboard router as the single-task PATCH path. Dashboard
+    authentication is not the separate human credential, so this route can
+    never assert ``human_approved`` itself.
     It must refuse review/blocked/scheduled -> ready per-id, exactly like
     ``_update_task_impl`` (see test_patch_block_then_unblock /
     test_patch_schedule_then_unblock). This replaces a prior version of
