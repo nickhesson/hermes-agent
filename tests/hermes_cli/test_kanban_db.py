@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import os
 import sqlite3
 import subprocess
@@ -51,6 +52,46 @@ def test_init_db_is_idempotent(kanban_home):
         tasks = kb.list_tasks(conn)
     assert len(tasks) == 1
     assert tasks[0].title == "persisted"
+
+
+def test_default_spawn_scrubs_server_and_deploy_tokens_from_worker_env(
+    kanban_home, tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("API_SERVER_KEY", "server-key-workers-must-not-inherit")
+    monkeypatch.setenv("API_SERVER_HUMAN_APPROVAL_KEY", "human-key-workers-must-not-inherit")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-token-workers-must-not-inherit")
+    monkeypatch.setenv("WRANGLER_API_TOKEN", "wrangler-token-workers-must-not-inherit")
+    monkeypatch.setenv("OPENAI_API_KEY", "model-key-workers-still-need")
+    monkeypatch.setenv("HERMES_RUNTIME_MARKER", "keep-hermes-env")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="spawn env scrub", assignee="studio-release-gatekeeper")
+        task = kb.get_task(conn, task_id)
+
+    captured: dict[str, object] = {}
+
+    class FakeProc:
+        pid = 4242
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs["env"]
+        return FakeProc()
+
+    monkeypatch.setattr(kb, "_resolve_hermes_argv", lambda: [sys.executable, "-m", "hermes"])
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    assert kb._default_spawn(task, str(workspace)) == 4242
+    env = captured["env"]
+    assert "API_SERVER_KEY" not in env
+    assert "API_SERVER_HUMAN_APPROVAL_KEY" not in env
+    assert "CLOUDFLARE_API_TOKEN" not in env
+    assert "WRANGLER_API_TOKEN" not in env
+    assert env["OPENAI_API_KEY"] == "model-key-workers-still-need"
+    assert env["HERMES_RUNTIME_MARKER"] == "keep-hermes-env"
+    assert env["HERMES_KANBAN_TASK"] == task_id
 
 
 def test_init_creates_expected_tables(kanban_home):
@@ -2509,6 +2550,189 @@ def test_dir_child_completion_unblocks_deferred_scratch_parent(kanban_home, tmp_
     assert child_dir.exists(), "Non-scratch 'dir' child workspace is never deleted"
 
 
+# ---------------------------------------------------------------------------
+# Deliverable preservation: workspace archival + artifact claim verification
+# ---------------------------------------------------------------------------
+#
+# Regression suite for completed tasks whose comments cited artifact paths
+# under workspaces/<task_id>/ that were rmtree'd minutes later (observed
+# 2026-07-01 on the jax-noah-studio board: t_dd9720a3 / t_59e561e5).
+
+def _default_board_artifacts_root():
+    return kb.workspaces_root().parent / "artifacts"
+
+
+def test_complete_archives_nonempty_scratch_workspace(kanban_home):
+    """Files a worker leaves in its scratch workspace survive completion:
+    the dir is archived to the board's artifacts/<task_id>/ dir and the
+    completed event / run metadata reference the archived paths."""
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="deliverable")
+        task = kb.get_task(conn, t)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, t, ws)
+        deliverable = ws / "report.md"
+        deliverable.write_text("findings\n", encoding="utf-8")
+        (ws / "sub").mkdir()
+        (ws / "sub" / "data.csv").write_text("a,b\n", encoding="utf-8")
+
+        kb.complete_task(
+            conn, t, summary="wrote the report",
+            metadata={"artifacts": [str(deliverable)]},
+        )
+
+        archived = _default_board_artifacts_root() / t
+        assert not ws.exists(), "live scratch dir is still removed"
+        assert (archived / "report.md").read_text(encoding="utf-8") == "findings\n"
+        assert (archived / "sub" / "data.csv").exists(), (
+            "the whole workspace tree is preserved, not just claimed artifacts"
+        )
+
+        # The recorded paths must point at locations that still exist.
+        events = kb.list_events(conn, t)
+        completed = [e for e in events if e.kind == "completed"]
+        assert len(completed) == 1
+        payload = completed[0].payload or {}
+        assert payload.get("artifacts") == [str(archived / "report.md")]
+        assert payload.get("workspace_archived_to") == str(archived)
+        run = kb.latest_run(conn, t)
+        assert run.metadata.get("artifacts") == [str(archived / "report.md")]
+        assert Path(run.metadata["artifacts"][0]).is_file()
+
+
+def test_complete_blocked_when_claimed_artifact_missing(kanban_home, tmp_path):
+    """A completion claiming a deliverable path that was never written is
+    rejected before any state change, with an auditable event."""
+    ghost = tmp_path / "never-written.pdf"
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="false-write")
+        before = kb.get_task(conn, t).status
+
+        with pytest.raises(kb.MissingArtifactsError) as exc_info:
+            kb.complete_task(
+                conn, t, summary="claims a ghost",
+                metadata={"artifacts": [str(ghost)]},
+            )
+        assert exc_info.value.missing == [str(ghost)]
+
+        task = kb.get_task(conn, t)
+        assert task.status == before, "rejected completion must not mutate the task"
+        blocked = [
+            e for e in kb.list_events(conn, t)
+            if e.kind == "completion_blocked_missing_artifacts"
+        ]
+        assert len(blocked) == 1
+        assert blocked[0].payload["missing_artifacts"] == [str(ghost)]
+
+        # Writing the file for real unblocks the retry.
+        ghost.write_bytes(b"%PDF-real")
+        assert kb.complete_task(
+            conn, t, summary="real now",
+            metadata={"artifacts": [str(ghost)]},
+        )
+
+
+def test_relative_artifact_claim_resolves_against_workspace(kanban_home):
+    """A relative artifacts claim resolves against the task workspace and
+    is rewritten to the archived absolute path on completion."""
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="relative-claim")
+        task = kb.get_task(conn, t)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, t, ws)
+        (ws / "summary.md").write_text("done\n", encoding="utf-8")
+
+        kb.complete_task(
+            conn, t, summary="ok",
+            metadata={"artifacts": ["summary.md"]},
+        )
+
+        archived = _default_board_artifacts_root() / t
+        run = kb.latest_run(conn, t)
+        assert run.metadata.get("artifacts") == [str(archived / "summary.md")]
+        assert (archived / "summary.md").is_file()
+
+
+def test_deferred_parent_archive_preserves_files(kanban_home):
+    """The deferred parent sweep (#33774) archives a non-empty parent
+    workspace instead of deleting it once the last child completes."""
+    with kb.connect() as conn:
+        parent = kb.create_task(conn, title="parent")
+        child = kb.create_task(conn, title="child")
+        kb.link_tasks(conn, parent, child)
+        p_task = kb.get_task(conn, parent)
+        parent_ws = kb.resolve_workspace(p_task)
+        kb.set_workspace_path(conn, parent, parent_ws)
+        handoff = parent_ws / "handoff.json"
+        handoff.write_text("{}", encoding="utf-8")
+
+        kb.complete_task(conn, parent, result="handoff written")
+        assert parent_ws.exists(), "deferred while child active"
+        assert handoff.exists()
+
+        kb.complete_task(conn, child, result="consumed handoff")
+
+        archived = _default_board_artifacts_root() / parent
+        assert not parent_ws.exists(), "parent scratch dir swept after last child"
+        assert (archived / "handoff.json").is_file(), (
+            "deferred sweep must archive, not delete, a non-empty workspace"
+        )
+        deferred_events = [
+            e for e in kb.list_events(conn, parent)
+            if e.kind == "workspace_archived"
+        ]
+        assert len(deferred_events) == 1
+        assert deferred_events[0].payload["to"] == str(archived)
+        assert deferred_events[0].payload.get("deferred") is True
+
+
+def test_artifact_claim_accepted_from_archived_workspace(kanban_home):
+    """Retry edge: if the workspace was already archived (mid-completion
+    crash), a claim naming the original path still verifies against the
+    archived copy and is remapped to it."""
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="retry-after-archive")
+        task = kb.get_task(conn, t)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, t, ws)
+        original = ws / "result.txt"
+        original.write_text("v1\n", encoding="utf-8")
+
+        # Simulate a prior attempt that archived the dir but failed to
+        # commit the completion.
+        archived = _default_board_artifacts_root() / t
+        archived.parent.mkdir(parents=True, exist_ok=True)
+        ws.rename(archived)
+
+        assert kb.complete_task(
+            conn, t, summary="retry",
+            metadata={"artifacts": [str(original)]},
+        )
+        run = kb.latest_run(conn, t)
+        assert run.metadata.get("artifacts") == [str(archived / "result.txt")]
+
+
+def test_workspace_archive_collision_gets_suffix(kanban_home):
+    """A pre-existing archive dir for the task id is never clobbered —
+    the new archive lands at a suffixed sibling."""
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="collide")
+        task = kb.get_task(conn, t)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, t, ws)
+        (ws / "new.txt").write_text("new\n", encoding="utf-8")
+
+        stale = _default_board_artifacts_root() / t
+        stale.mkdir(parents=True)
+        (stale / "old.txt").write_text("old\n", encoding="utf-8")
+
+        kb.complete_task(conn, t, result="ok")
+
+        assert (stale / "old.txt").read_text(encoding="utf-8") == "old\n"
+        suffixed = _default_board_artifacts_root() / f"{t}-1"
+        assert (suffixed / "new.txt").read_text(encoding="utf-8") == "new\n"
+
+
 def test_is_managed_scratch_path_accepts_per_board_workspaces(kanban_home, tmp_path):
     """Per-board scratch dirs under ``<kanban_home>/kanban/boards/<slug>/workspaces`` are managed."""
     board_scratch = kanban_home / "kanban" / "boards" / "my-board" / "workspaces" / "task-1"
@@ -2562,6 +2786,251 @@ def test_is_managed_scratch_path_rejects_kanban_metadata_subtrees(kanban_home):
     task_dir = board_workspaces / "task-42"
     task_dir.mkdir(parents=True, exist_ok=True)
     assert kb._is_managed_scratch_path(task_dir)
+
+
+# ---------------------------------------------------------------------------
+# Retention sweep for archived workspaces (gc_archived_workspaces)
+# ---------------------------------------------------------------------------
+#
+# The archival above fixes deliverable loss but makes artifacts/<task_id>/
+# grow without bound. The sweep deletes archives of terminal tasks after a
+# retention window, with the same containment discipline as the scratch
+# cleanup and an auditable manifest line per deletion.
+
+def _complete_with_archived_deliverable(conn, *, title="deliverable"):
+    """Create + complete a task whose workspace archives a file; return
+    (task_id, archived_dir)."""
+    t = kb.create_task(conn, title=title)
+    task = kb.get_task(conn, t)
+    ws = kb.resolve_workspace(task)
+    kb.set_workspace_path(conn, t, ws)
+    (ws / "report.md").write_text("findings\n", encoding="utf-8")
+    kb.complete_task(conn, t, result="ok")
+    archived = _default_board_artifacts_root() / t
+    assert archived.is_dir()
+    return t, archived
+
+
+def _backdate_archive(conn, task_id, archived, *, days):
+    """Age both signals the sweep considers: dir mtime and completed_at."""
+    past = time.time() - days * 24 * 3600
+    os.utime(archived, (past, past))
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET completed_at = ? WHERE id = ?",
+            (int(past), task_id),
+        )
+
+
+def test_gc_archived_workspaces_removes_expired_terminal_dirs(kanban_home):
+    """An archived dir of a done task older than the retention window is
+    deleted, with a manifest line and a workspace_archive_gc event."""
+    with kb.connect() as conn:
+        t, archived = _complete_with_archived_deliverable(conn)
+        _backdate_archive(conn, t, archived, days=45)
+
+        summary = kb.gc_archived_workspaces(conn)  # default 30-day window
+
+        assert not archived.exists()
+        assert [e["task_id"] for e in summary["removed"]] == [t]
+        entry = summary["removed"][0]
+        assert entry["status"] == "done"
+        assert entry["age_days"] > 30
+        assert entry["files"] == 1
+
+        manifest = _default_board_artifacts_root() / "gc-manifest.jsonl"
+        lines = [
+            json.loads(line)
+            for line in manifest.read_text(encoding="utf-8").splitlines()
+        ]
+        assert len(lines) == 1
+        assert lines[0]["task_id"] == t
+        assert lines[0]["path"] == str(archived.resolve())
+
+        gc_evts = [
+            e for e in kb.list_events(conn, t)
+            if e.kind == "workspace_archive_gc"
+        ]
+        assert len(gc_evts) == 1
+        assert gc_evts[0].payload["path"] == str(archived.resolve())
+
+
+def test_gc_archived_workspaces_keeps_recent_dirs(kanban_home):
+    """A freshly archived dir stays for the full retention window."""
+    with kb.connect() as conn:
+        t, archived = _complete_with_archived_deliverable(conn)
+
+        summary = kb.gc_archived_workspaces(conn)
+
+        assert archived.is_dir()
+        assert summary["removed"] == []
+        assert summary["kept"] == 1
+
+
+def test_gc_archived_workspaces_age_uses_newest_signal(kanban_home):
+    """An old dir mtime alone cannot expire a recently completed task's
+    archive: age is the NEWEST of dir mtime and completed_at."""
+    with kb.connect() as conn:
+        t, archived = _complete_with_archived_deliverable(conn)
+        # Backdate only the mtime; completed_at stays "now".
+        past = time.time() - 45 * 24 * 3600
+        os.utime(archived, (past, past))
+
+        summary = kb.gc_archived_workspaces(conn)
+
+        assert archived.is_dir()
+        assert summary["removed"] == []
+        assert summary["kept"] == 1
+
+
+def test_gc_archived_workspaces_keeps_non_terminal_tasks(kanban_home):
+    """An archive dir whose task is still active is never deleted, no
+    matter how old it looks (e.g. a mid-completion crash left it behind
+    and the task was retried)."""
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="still-active")
+        stale = _default_board_artifacts_root() / t
+        stale.mkdir(parents=True)
+        (stale / "partial.txt").write_text("wip\n", encoding="utf-8")
+        past = time.time() - 90 * 24 * 3600
+        os.utime(stale, (past, past))
+
+        summary = kb.gc_archived_workspaces(conn)
+
+        assert stale.is_dir()
+        assert summary["removed"] == []
+        assert summary["kept"] == 1
+
+
+def test_gc_archived_workspaces_skips_unknown_dirs(kanban_home):
+    """A dir the sweep cannot attribute to a task in this board's DB is
+    left alone — never delete what you can't attribute."""
+    root = _default_board_artifacts_root()
+    stray = root / "not-a-task-id"
+    stray.mkdir(parents=True)
+    past = time.time() - 90 * 24 * 3600
+    os.utime(stray, (past, past))
+
+    with kb.connect() as conn:
+        summary = kb.gc_archived_workspaces(conn)
+
+    assert stray.is_dir()
+    assert summary["removed"] == []
+    assert summary["skipped"] == 1
+
+
+def test_gc_archived_workspaces_sweeps_collision_suffixed_dirs(kanban_home):
+    """Collision archives (``<task_id>-1`` from _archive_scratch_workspace)
+    map back to their task id and expire on the same schedule."""
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="collide")
+        task = kb.get_task(conn, t)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, t, ws)
+        (ws / "new.txt").write_text("new\n", encoding="utf-8")
+        stale = _default_board_artifacts_root() / t
+        stale.mkdir(parents=True)
+        (stale / "old.txt").write_text("old\n", encoding="utf-8")
+        kb.complete_task(conn, t, result="ok")
+        suffixed = _default_board_artifacts_root() / f"{t}-1"
+        assert suffixed.is_dir()
+
+        _backdate_archive(conn, t, stale, days=45)
+        os.utime(suffixed, (time.time() - 45 * 24 * 3600,) * 2)
+
+        summary = kb.gc_archived_workspaces(conn)
+
+        assert not stale.exists()
+        assert not suffixed.exists()
+        assert sorted(e["path"] for e in summary["removed"]) == sorted(
+            [str(stale.resolve()), str(suffixed.resolve())]
+        )
+        assert all(e["task_id"] == t for e in summary["removed"])
+
+
+def test_gc_archived_workspaces_never_follows_symlinks(kanban_home, tmp_path):
+    """A symlink planted at artifacts/<task_id> is skipped outright — the
+    sweep must not rmtree through it into the target."""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "precious.txt").write_text("do not delete\n", encoding="utf-8")
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="symlinked")
+        kb.complete_task(conn, t, result="ok")
+        root = _default_board_artifacts_root()
+        root.mkdir(parents=True, exist_ok=True)
+        link = root / t
+        link.symlink_to(victim)
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET completed_at = ? WHERE id = ?",
+                (int(time.time()) - 90 * 24 * 3600, t),
+            )
+
+        summary = kb.gc_archived_workspaces(conn)
+
+    assert link.is_symlink()
+    assert (victim / "precious.txt").exists()
+    assert summary["removed"] == []
+    assert summary["skipped"] == 1
+
+
+def test_gc_archived_workspaces_dry_run_deletes_nothing(kanban_home):
+    """dry_run reports the would-be deletions without touching disk, the
+    manifest, or the event log."""
+    with kb.connect() as conn:
+        t, archived = _complete_with_archived_deliverable(conn)
+        _backdate_archive(conn, t, archived, days=45)
+
+        summary = kb.gc_archived_workspaces(conn, dry_run=True)
+
+        assert archived.is_dir()
+        assert [e["task_id"] for e in summary["removed"]] == [t]
+        assert not (_default_board_artifacts_root() / "gc-manifest.jsonl").exists()
+        assert not any(
+            e.kind == "workspace_archive_gc" for e in kb.list_events(conn, t)
+        )
+
+
+def test_gc_archived_workspaces_respects_retention_override(kanban_home):
+    """older_than_seconds is honoured: a 10-day-old archive survives the
+    default window but falls to a 7-day one."""
+    with kb.connect() as conn:
+        t, archived = _complete_with_archived_deliverable(conn)
+        _backdate_archive(conn, t, archived, days=10)
+
+        assert kb.gc_archived_workspaces(conn)["removed"] == []
+        assert archived.is_dir()
+
+        summary = kb.gc_archived_workspaces(
+            conn, older_than_seconds=7 * 24 * 3600,
+        )
+        assert not archived.exists()
+        assert [e["task_id"] for e in summary["removed"]] == [t]
+
+
+def test_gc_archived_workspaces_per_board_isolation(kanban_home):
+    """Sweeping one board only touches that board's artifacts root."""
+    with kb.connect() as conn:
+        default_t, default_archived = _complete_with_archived_deliverable(conn)
+        _backdate_archive(conn, default_t, default_archived, days=45)
+
+    kb.create_board("beta")
+    with kb.scoped_current_board("beta"):
+        with kb.connect() as conn:
+            beta_t, beta_archived = _complete_with_archived_deliverable(
+                conn, title="beta deliverable",
+            )
+            assert "boards/beta/artifacts" in str(beta_archived).replace(os.sep, "/")
+            _backdate_archive(conn, beta_t, beta_archived, days=45)
+
+            summary = kb.gc_archived_workspaces(conn)
+
+    assert not beta_archived.exists()
+    assert [e["task_id"] for e in summary["removed"]] == [beta_t]
+    assert default_archived.is_dir(), (
+        "sweeping board beta must not touch the default board's archives"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -4790,3 +5259,42 @@ def test_bare_connect_does_not_close_on_context_exit(tmp_path):
     # Still usable after with-block exit (the leak).
     conn.execute("SELECT 1").fetchone()
     conn.close()  # explicit close to avoid leaking THIS test
+
+
+def test_dispatch_force_task_bypasses_recent_success_guard(
+    kanban_home, all_assignees_spawnable,
+):
+    """An external orchestrator re-readies a card for its next pipeline stage
+    right after a completed run. The recent_success guard defers normal
+    dispatch for an hour — force_task_ids must bypass it for exactly the
+    listed card (and only that card)."""
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="stage-advance", assignee="a")
+        other = kb.create_task(conn, title="unforced", assignee="a")
+        now = int(__import__("time").time())
+        for t in (tid, other):
+            kb.claim_task(conn, t)
+            run_id = kb.get_task(conn, t).current_run_id
+            conn.execute(
+                "UPDATE task_runs SET outcome='completed', status='completed', "
+                "ended_at=? WHERE id=?",
+                (now, run_id),
+            )
+            conn.execute(
+                "UPDATE tasks SET status='ready', current_run_id=NULL, "
+                "claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?",
+                (t,),
+            )
+        conn.commit()
+
+        # Both cards are guarded on a normal tick.
+        res = kb.dispatch_once(conn, dry_run=True)
+        guarded = {t for t, _ in res.respawn_guarded}
+        assert {tid, other} <= guarded
+
+        # Forcing one card bypasses the guard for it alone.
+        res = kb.dispatch_once(conn, dry_run=True, force_task_ids={tid})
+        guarded = {t for t, _ in res.respawn_guarded}
+        spawnable = {t for t, _, _ in res.spawned}
+        assert tid in spawnable and tid not in guarded
+        assert other in guarded and other not in spawnable

@@ -819,7 +819,32 @@ class UpdateTaskBody(BaseModel):
 
 
 @router.patch("/tasks/{task_id}")
-def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None)):
+def update_task(
+    task_id: str,
+    payload: UpdateTaskBody,
+    board: Optional[str] = Query(None),
+):
+    # SECURITY: this FastAPI-decorated route deliberately has NO
+    # ``human_approved`` parameter. The dashboard runs on loopback with no
+    # auth, and FastAPI sources any plain bool param from the query string —
+    # so a signature like ``human_approved: bool = False`` would let ANY local
+    # process cross the review/blocked/scheduled→ready human gate via
+    # ``PATCH /api/plugins/kanban/tasks/{id}?human_approved=true`` (found by
+    # adversarial review 2026-07-01). The cookie/loopback dashboard path is
+    # therefore hard-wired to ``human_approved=False`` and can never assert the
+    # gate. Only ``_update_task_impl`` accepts the flag, and only the
+    # api_server handler — which verified X-Hermes-Human-Approval against
+    # API_SERVER_HUMAN_APPROVAL_KEY — calls it with True.
+    return _update_task_impl(task_id, payload, board=board, human_approved=False)
+
+
+def _update_task_impl(
+    task_id: str,
+    payload: "UpdateTaskBody",
+    *,
+    board: Optional[str] = None,
+    human_approved: bool = False,
+):
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
@@ -853,9 +878,23 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
                 ok = kanban_db.block_task(conn, task_id, reason=payload.block_reason)
             elif s == "scheduled":
                 ok = kanban_db.schedule_task(conn, task_id, reason=payload.block_reason)
+            elif s == "review":
+                ok = _set_status_direct(conn, task_id, "review")
             elif s == "ready":
                 # Re-open a blocked/scheduled task, or just an explicit status set.
                 current = kanban_db.get_task(conn, task_id)
+                if (
+                    current
+                    and current.status in ("review", "blocked", "scheduled")
+                    and not human_approved
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            "Moving review/blocked/scheduled cards to 'ready' requires "
+                            "a separate human approval credential"
+                        ),
+                    )
                 if current and current.status in ("blocked", "scheduled"):
                     ok = kanban_db.unblock_task(conn, task_id)
                 else:
@@ -868,7 +907,7 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
                     status_code=400,
                     detail="Cannot set status to 'running' directly; use the dispatcher/claim path",
                 )
-            elif s in ("todo", "triage", "scheduled"):
+            elif s in ("todo", "triage"):
                 ok = _set_status_direct(conn, task_id, s)
             else:
                 raise HTTPException(status_code=400, detail=f"unknown status: {s}")
@@ -1212,7 +1251,7 @@ def bulk_update(payload: BulkTaskBody, board: Optional[str] = Query(None)):
                         continue
                     elif s == "scheduled":
                         ok = kanban_db.schedule_task(conn, tid)
-                    elif s in {"todo", "triage"}:
+                    elif s in {"todo", "triage", "review"}:
                         ok = _set_status_direct(conn, tid, s)
                     else:
                         entry.update(ok=False, error=f"unknown status {s!r}")
@@ -1956,12 +1995,19 @@ def dispatch(
     dry_run: bool = Query(False),
     max_n: int = Query(8, alias="max"),
     board: Optional[str] = Query(None),
+    force_task: Optional[str] = Query(
+        None,
+        description="Comma-separated task ids whose respawn guard is bypassed "
+                    "this tick (external orchestrator stage advancement).",
+    ),
 ):
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
+        forced = {t.strip() for t in (force_task or "").split(",") if t.strip()} or None
         result = kanban_db.dispatch_once(
             conn, dry_run=dry_run, max_spawn=max_n, board=board,
+            force_task_ids=forced,
         )
         # DispatchResult is a dataclass.
         try:

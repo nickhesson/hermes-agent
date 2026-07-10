@@ -44,6 +44,7 @@ _GATE_PUBLIC_PREFIXES: tuple[str, ...] = (
     "/auth/login",
     "/auth/callback",
     "/auth/password-login",
+    "/api/auth/mobile-handoff/consume",
     "/auth/logout",
     "/login",
     "/api/auth/providers",
@@ -274,6 +275,7 @@ async def gated_auth_middleware(
     path = request.url.path
     if _path_is_public(path):
         return await call_next(request)
+
 
     at, _rt = read_session_cookies(request)
     if not at and not _rt:

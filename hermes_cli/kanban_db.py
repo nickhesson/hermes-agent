@@ -2556,8 +2556,8 @@ def create_task(
     # Resolve workspace_path from board-level default_workdir when the
     # caller did not specify one explicitly. Board defaults represent
     # persistent project checkouts, so only persistent workspace kinds may
-    # inherit them. Scratch workspaces are auto-deleted on completion and
-    # must stay under the per-board scratch root created by
+    # inherit them. Scratch workspaces are archived-or-deleted on completion
+    # and must stay under the per-board scratch root created by
     # ``resolve_workspace``; inheriting ``default_workdir`` for a scratch
     # task would point cleanup at the user's source tree (#28818). The
     # containment guard in ``_cleanup_workspace`` is the safety rail, but
@@ -3975,6 +3975,80 @@ class HallucinatedCardsError(ValueError):
         )
 
 
+class MissingArtifactsError(ValueError):
+    """Raised by ``complete_task`` when ``metadata['artifacts']`` claims
+    deliverable paths that do not exist on disk.
+
+    The missing list is attached as ``.missing`` for callers that want
+    structured access. Kept as ``ValueError`` subclass so existing
+    tool-error handlers treat it as a recoverable user error.
+    """
+
+    def __init__(self, missing: list[str], completing_task_id: str):
+        self.missing = list(missing)
+        self.completing_task_id = completing_task_id
+        super().__init__(
+            f"completion blocked: claimed artifacts that do not exist "
+            f"on disk: {', '.join(missing)}"
+        )
+
+
+def _claimed_artifact_paths(metadata: Optional[dict]) -> list[str]:
+    """Extract the cleaned ``metadata['artifacts']`` claim list."""
+    if not isinstance(metadata, dict):
+        return []
+    raw = metadata.get("artifacts")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [str(p).strip() for p in raw if isinstance(p, str) and str(p).strip()]
+
+
+def _resolve_claimed_artifact(
+    raw: str,
+    *,
+    workspace_path: Optional[str],
+    task_id: str,
+    archived_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Resolve one claimed artifact path to an existing file/dir, else None.
+
+    Relative claims resolve against the task's workspace (absolute paths
+    are preferred; a relative claim with no workspace cannot be verified
+    and resolves to None). When the original location is gone because the
+    scratch workspace was already archived (completion retry after a
+    partial failure, or the deferred parent sweep), the archived copy
+    counts — pass ``archived_dir`` for a known archive location,
+    otherwise the deterministic ``_workspace_archive_target`` is probed.
+    """
+    p = Path(raw).expanduser()
+    wp = Path(workspace_path).expanduser() if workspace_path else None
+    if not p.is_absolute():
+        if wp is None:
+            return None
+        p = wp / p
+    try:
+        if p.exists():
+            return p
+    except OSError:
+        return None
+    if wp is None:
+        return None
+    try:
+        rel = p.resolve(strict=False).relative_to(wp.resolve(strict=False))
+    except (ValueError, OSError):
+        return None
+    base = archived_dir if archived_dir is not None else _workspace_archive_target(wp, task_id)
+    if base is None:
+        return None
+    try:
+        candidate = base / rel
+        if candidate.exists():
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
 def complete_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -4006,6 +4080,17 @@ def complete_task(
     ``completion_blocked_hallucination`` event is emitted so the rejected
     attempt is auditable. When all ids verify, they are recorded on the
     ``completed`` event payload.
+
+    ``metadata['artifacts']`` (populated by ``kanban_complete(artifacts=
+    [...])``) is a claim that deliverable files exist. Claims are verified
+    before the write txn: any path that does not exist (after resolving
+    relative claims against the task workspace) blocks the completion
+    with a :class:`MissingArtifactsError` and a
+    ``completion_blocked_missing_artifacts`` event. On success, a
+    non-empty scratch workspace is archived to the board's sibling
+    ``artifacts/<task_id>/`` dir before the completed event is written,
+    and claimed paths are rewritten to their archived locations so the
+    recorded paths outlive workspace cleanup.
 
     After a successful completion, ``summary`` and ``result`` are scanned
     for prose references like ``t_deadbeefcafe`` that do not resolve.
@@ -4041,6 +4126,40 @@ def complete_task(
             raise HallucinatedCardsError(phantom_cards, task_id)
     else:
         verified_cards = []
+
+    # Gate #2: claimed deliverable paths must actually exist on disk.
+    # Workers have been observed completing with artifact paths that were
+    # never written ("Patch validation failed (no files were modified)"
+    # runs still reporting deliverables). Same shape as the created_cards
+    # gate: runs BEFORE the write txn, leaves the task in-flight, and
+    # emits an auditable event on rejection.
+    claimed_artifacts = _claimed_artifact_paths(metadata)
+    ws_path: Optional[str] = None
+    if claimed_artifacts:
+        _ws_row = conn.execute(
+            "SELECT workspace_path FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        ws_path = _ws_row["workspace_path"] if _ws_row else None
+        missing_artifacts = [
+            raw for raw in claimed_artifacts
+            if _resolve_claimed_artifact(
+                raw, workspace_path=ws_path, task_id=task_id,
+            ) is None
+        ]
+        if missing_artifacts:
+            with write_txn(conn):
+                _append_event(
+                    conn, task_id, "completion_blocked_missing_artifacts",
+                    {
+                        "missing_artifacts": missing_artifacts,
+                        "summary_preview": (
+                            (summary or result or "").strip().splitlines()[0][:200]
+                            if (summary or result)
+                            else None
+                        ),
+                    },
+                )
+            raise MissingArtifactsError(missing_artifacts, task_id)
 
     with write_txn(conn):
         if expected_run_id is None:
@@ -4080,6 +4199,44 @@ def complete_task(
             )
         if cur.rowcount != 1:
             return False
+        # Preserve worker deliverables: archive a non-empty scratch
+        # workspace into the board's sibling ``artifacts/`` dir NOW —
+        # before the completed event is written — so the event payload
+        # and run metadata carry paths that survive workspace cleanup.
+        # Skipped while linked children are still active; the deferred
+        # sweep in ``_cleanup_workspace`` archives instead once the last
+        # child completes (#33774).
+        archived_ws: Optional[Path] = None
+        _ws_row = conn.execute(
+            "SELECT workspace_kind, workspace_path FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        ws_path = _ws_row["workspace_path"] if _ws_row else None
+        if _ws_row and _ws_row["workspace_kind"] == "scratch" and ws_path:
+            _active_children = conn.execute(
+                "SELECT 1 FROM task_links l "
+                "JOIN tasks t ON t.id = l.child_id "
+                "WHERE l.parent_id = ? AND t.status NOT IN ('done', 'archived', 'failed', 'cancelled') "
+                "LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if not _active_children:
+                archived_ws = _archive_scratch_workspace(Path(ws_path), task_id)
+        # Rewrite claimed artifact paths to their durable locations:
+        # absolutized against the workspace, and remapped into the
+        # archive when the workspace was just moved there.
+        if claimed_artifacts:
+            durable_artifacts: list[str] = []
+            for _raw in claimed_artifacts:
+                _resolved = _resolve_claimed_artifact(
+                    _raw, workspace_path=ws_path, task_id=task_id,
+                    archived_dir=archived_ws,
+                )
+                durable_artifacts.append(
+                    str(_resolved) if _resolved is not None else _raw
+                )
+            metadata = dict(metadata)  # verified dict by the gate above
+            metadata["artifacts"] = durable_artifacts
         run_id = _end_run(
             conn, task_id,
             outcome="completed", status="done",
@@ -4109,6 +4266,8 @@ def complete_task(
         }
         if verified_cards:
             completed_payload["verified_cards"] = verified_cards
+        if archived_ws is not None:
+            completed_payload["workspace_archived_to"] = str(archived_ws)
         # Carry artifact paths in the event payload so the gateway
         # notifier can upload them as native attachments alongside the
         # completion message. Workers pass these via
@@ -4199,10 +4358,14 @@ def _is_managed_scratch_path(p: Path) -> bool:
     real source tree can otherwise pair with ``workspace_kind='scratch'`` and
     cause task completion to delete user data (#28818).
     """
-    try:
-        p_abs = p.resolve(strict=False)
-    except OSError:
-        return False
+    return _managed_scratch_root_for(p) is not None
+
+
+def _managed_scratch_roots() -> list[Path]:
+    """Enumerate the workspaces roots recognized by the containment guard.
+
+    See :func:`_is_managed_scratch_path` for what qualifies as a root.
+    """
     roots: list[Path] = []
     override = os.environ.get("HERMES_KANBAN_WORKSPACES_ROOT", "").strip()
     if override:
@@ -4238,24 +4401,147 @@ def _is_managed_scratch_path(p: Path) -> bool:
                     roots.append((entry / "workspaces").resolve(strict=False))
                 except OSError:
                     continue
-    for root in roots:
+    return roots
+
+
+def _managed_scratch_root_for(p: Path) -> Optional[Path]:
+    """Return the managed workspaces root that strictly contains *p*, else None."""
+    try:
+        p_abs = p.resolve(strict=False)
+    except OSError:
+        return None
+    for root in _managed_scratch_roots():
         if p_abs == root:
             continue
         try:
             if p_abs.is_relative_to(root):
-                return True
+                return root
         except ValueError:
             continue
-    return False
+    return None
+
+
+def _workspace_archive_target(wp: Path, task_id: str) -> Optional[Path]:
+    """Deterministic archive dir for a managed scratch workspace.
+
+    ``<board>/workspaces/<task>`` archives to ``<board>/artifacts/<task_id>``
+    — a sibling of the containing workspaces root, so per-board scratch
+    output lands next to the board's own metadata, and an env-override
+    root archives next to itself. None when *wp* is not managed.
+    """
+    root = _managed_scratch_root_for(wp)
+    if root is None:
+        return None
+    return root.parent / "artifacts" / task_id
+
+
+def _managed_artifacts_roots() -> list[Path]:
+    """Enumerate the archive roots paired with the managed workspaces roots.
+
+    :func:`_archive_scratch_workspace` writes to ``<workspaces root>.parent
+    / "artifacts"`` — this is the same derivation, so the retention sweep
+    (:func:`gc_archived_workspaces`) can only ever delete where the
+    archiver can write.
+    """
+    roots: list[Path] = []
+    for ws_root in _managed_scratch_roots():
+        try:
+            roots.append((ws_root.parent / "artifacts").resolve(strict=False))
+        except OSError:
+            continue
+    return roots
+
+
+def _managed_artifacts_root_for(p: Path) -> Optional[Path]:
+    """Return the managed artifacts root that strictly contains *p*, else None.
+
+    Same strict-descendancy discipline as :func:`_managed_scratch_root_for`:
+    a path equal to an artifacts root itself is NOT contained — deleting
+    the root would wipe every task's archived deliverables at once.
+    """
+    try:
+        p_abs = p.resolve(strict=False)
+    except OSError:
+        return None
+    for root in _managed_artifacts_roots():
+        if p_abs == root:
+            continue
+        try:
+            if p_abs.is_relative_to(root):
+                return root
+        except ValueError:
+            continue
+    return None
+
+
+def _scratch_dir_is_empty(wp: Path) -> bool:
+    """True when *wp* has no entries (or is unreadable/missing)."""
+    try:
+        with os.scandir(wp) as it:
+            return next(it, None) is None
+    except OSError:
+        return True
+
+
+def _archive_scratch_workspace(wp: Path, task_id: str) -> Optional[Path]:
+    """Move a non-empty managed scratch dir into the board's archive dir.
+
+    Returns the final archive path, or None when there is nothing to
+    archive (missing/empty/unmanaged dir) or the move failed. Callers
+    must re-check emptiness before deleting so an archive failure
+    degrades to a leaked workspace, never to data loss.
+    """
+    try:
+        if not wp.is_dir() or _scratch_dir_is_empty(wp):
+            return None
+        target = _workspace_archive_target(wp, task_id)
+        if target is None:
+            return None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        final = target
+        suffix = 1
+        while final.exists():
+            final = target.with_name(f"{target.name}-{suffix}")
+            suffix += 1
+        import shutil
+        try:
+            wp.rename(final)
+        except OSError:
+            # Cross-device rename (override root on another volume):
+            # copy first, delete the source only after the copy landed.
+            shutil.copytree(str(wp), str(final), dirs_exist_ok=True)
+            shutil.rmtree(wp, ignore_errors=True)
+        # Fresh retention clock: rename keeps the workspace's own mtime,
+        # which may already be past the retention window (a long-idle
+        # workspace archived by `kanban gc` for a never-completed task
+        # has no completed_at either) — gc_archived_workspaces would
+        # sweep it in the same run. Archival time IS the age the sweep
+        # should measure from.
+        try:
+            os.utime(final, None)
+        except OSError:
+            pass
+        return final
+    except Exception:
+        _log.warning(
+            "Failed to archive scratch workspace %s for task %s",
+            wp, task_id, exc_info=True,
+        )
+        return None
 
 
 def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
-    """Remove a task's scratch workspace dir and kill its stale tmux session.
+    """Archive-or-remove a task's scratch workspace and kill its stale tmux session.
 
     Called from :func:`complete_task` after the DB transaction commits.
     Best-effort — any error is swallowed so cleanup never blocks task completion.
-    Only ``scratch`` workspaces are removed; ``worktree`` and ``dir`` workspaces
-    are intentionally preserved.
+    Only ``scratch`` workspaces are touched; ``worktree`` and ``dir`` workspaces
+    are intentionally preserved. A non-empty scratch dir is archived to the
+    board's ``artifacts/<task_id>/`` dir (deliverables the worker left there
+    must survive completion); only an empty one is deleted. Usually
+    :func:`complete_task` has already archived the dir by the time this runs —
+    the archive branch here covers the deferred parent sweep and recovery
+    from a mid-completion crash.
     """
     try:
         row = conn.execute(
@@ -4298,8 +4584,25 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
             # completion would unconditionally ``shutil.rmtree`` that path
             # and silently delete the user's source data.
             if _is_managed_scratch_path(wp):
-                shutil.rmtree(wp, ignore_errors=True)
-                _log.debug("Removed scratch workspace: %s", wp)
+                archived = _archive_scratch_workspace(wp, task_id)
+                if archived is not None:
+                    _log.info(
+                        "Archived scratch workspace for task %s: %s -> %s",
+                        task_id, wp, archived,
+                    )
+                    with write_txn(conn):
+                        _append_event(
+                            conn, task_id, "workspace_archived",
+                            {"from": str(wp), "to": str(archived)},
+                        )
+                elif not wp.exists() or _scratch_dir_is_empty(wp):
+                    shutil.rmtree(wp, ignore_errors=True)
+                    _log.debug("Removed empty scratch workspace: %s", wp)
+                else:
+                    _log.warning(
+                        "Could not archive scratch workspace for task %s; "
+                        "leaving it in place: %s", task_id, wp,
+                    )
             else:
                 _log.warning(
                     "Refusing to remove out-of-scratch workspace for task %s: %s "
@@ -4348,12 +4651,28 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
             ).fetchone()
             if active:
                 continue  # still has active children
-            # All children done — safe to clean up parent workspace
+            # All children done — archive (non-empty) or remove (empty)
+            # the parent workspace, same policy as _cleanup_workspace.
             import shutil
             wp = Path(row["workspace_path"])
             if wp.is_dir() and _is_managed_scratch_path(wp):
-                shutil.rmtree(wp, ignore_errors=True)
-                _log.debug("Deferred cleanup: removed parent %s scratch workspace: %s", parent_id, wp)
+                archived = _archive_scratch_workspace(wp, parent_id)
+                if archived is not None:
+                    _log.info(
+                        "Deferred cleanup: archived parent %s scratch workspace: %s -> %s",
+                        parent_id, wp, archived,
+                    )
+                    with write_txn(conn):
+                        _append_event(
+                            conn, parent_id, "workspace_archived",
+                            {"from": str(wp), "to": str(archived), "deferred": True},
+                        )
+                elif _scratch_dir_is_empty(wp):
+                    shutil.rmtree(wp, ignore_errors=True)
+                    _log.debug(
+                        "Deferred cleanup: removed empty parent %s scratch workspace: %s",
+                        parent_id, wp,
+                    )
     except Exception:
         pass  # best-effort
 
@@ -4388,10 +4707,11 @@ def _cleanup_worker_tmux(conn: sqlite3.Connection, task_id: str) -> None:
 # First-use tip for scratch workspaces
 # ---------------------------------------------------------------------------
 #
-# Scratch workspaces are intentionally ephemeral — ``_cleanup_workspace``
-# removes them as soon as ``complete_task`` runs.  New users often don't
-# realize that and lose worker output (community report, May 2026).  The
-# behavior is right; the lack of warning is the bug.
+# Scratch workspaces are intentionally ephemeral — on completion a
+# non-empty one is archived to the board's ``artifacts/<task_id>/`` dir
+# and an empty one is deleted.  New users often don't realize the live
+# dir goes away and go looking for worker output at the old path
+# (community report, May 2026), so we still tip on first use.
 #
 # On the FIRST scratch workspace materialization across the whole install
 # we:
@@ -4407,9 +4727,10 @@ def _cleanup_worker_tmux(conn: sqlite3.Connection, task_id: str) -> None:
 _SCRATCH_TIP_SENTINEL_NAME = ".scratch_tip_shown"
 
 _SCRATCH_TIP_MESSAGE = (
-    "scratch workspaces are ephemeral — they're deleted when the task "
-    "completes. Use --workspace worktree: (git worktree) or "
-    "--workspace dir:/abs/path (existing dir) to preserve worker output."
+    "scratch workspaces are ephemeral — when the task completes, files "
+    "left there are archived to the board's artifacts/<task_id>/ dir and "
+    "the live dir is removed. Use --workspace worktree: (git worktree) or "
+    "--workspace dir:/abs/path (existing dir) for a persistent working dir."
 )
 
 
@@ -6960,8 +7281,15 @@ def dispatch_once(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    force_task_ids: Optional[set] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
+
+    ``force_task_ids``: task ids whose respawn guard is bypassed this tick.
+    Used by external orchestrators that deliberately re-ready a card for its
+    next pipeline stage right after a successful run — the ``recent_success``
+    guard would otherwise defer the spawn for an hour. Claim locks, profile
+    caps, and auto-block circuit breakers still apply.
 
     Thin wrapper around :func:`_dispatch_once_locked`. It acquires a
     non-blocking, board-scoped dispatch lock (issue #35240) so that two
@@ -6994,6 +7322,7 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            force_task_ids=force_task_ids,
         )
     with _dispatch_tick_lock(db_path) as held:
         if not held:
@@ -7010,6 +7339,7 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            force_task_ids=force_task_ids,
         )
 
 
@@ -7026,6 +7356,7 @@ def _dispatch_once_locked(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    force_task_ids: Optional[set] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick.
 
@@ -7247,6 +7578,10 @@ def _dispatch_once_locked(
         # consecutive failures, so a persistent auth error eventually
         # blocks via the normal path rather than on first occurrence.
         guard_reason = check_respawn_guard(conn, row["id"])
+        if guard_reason is not None and force_task_ids and row["id"] in force_task_ids:
+            # Explicitly forced by an external orchestrator — the re-ready
+            # after a completed stage is deliberate, not a runaway respawn.
+            guard_reason = None
         if guard_reason is not None:
             result.respawn_guarded.append((row["id"], guard_reason))
             # Emit an event so operators can see why the task was
@@ -7704,7 +8039,66 @@ def _default_spawn(
     profile_arg = normalize_profile_name(task.assignee)
 
     prompt = f"work kanban task {task.id}"
-    env = dict(os.environ)
+    # Workers must not inherit the dispatcher's full process environment: that
+    # can include API_SERVER_KEY / deploy tokens that would let an autonomous
+    # worker self-advance publish gates or deploy. Start from a tight allowlist
+    # and add only model/provider credentials needed for LLM calls.
+    model_credential_env = {
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_TOKEN",
+        "AZURE_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "AZURE_OPENAI_ENDPOINT",
+        "AZURE_OPENAI_AD_TOKEN",
+        "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY",
+        "GLM_API_KEY",
+        "GOOGLE_API_KEY",
+        "GROQ_API_KEY",
+        "KIMI_API_KEY",
+        "LM_API_KEY",
+        "LM_BASE_URL",
+        "MINIMAX_API_KEY",
+        "MINIMAX_CN_API_KEY",
+        "MISTRAL_API_KEY",
+        "NVIDIA_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENAI_ORG_ID",
+        "OPENAI_ORGANIZATION",
+        "OPENAI_PROJECT",
+        "OPENROUTER_API_KEY",
+        "STEPFUN_API_KEY",
+        "XAI_API_KEY",
+        "ZAI_API_KEY",
+        "Z_AI_API_KEY",
+    }
+    worker_runtime_env = {
+        "HOME",
+        "PATH",
+        "TERMINAL_MAX_FOREGROUND_TIMEOUT",
+        "TERMINAL_TIMEOUT",
+    }
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in worker_runtime_env
+        or key.startswith("HERMES_")
+        or key in model_credential_env
+    }
+    deny_exact = {
+        "API_SERVER_KEY",
+        "API_SERVER_HUMAN_APPROVAL_KEY",
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_ACCOUNT_ID",
+        "WRANGLER_API_TOKEN",
+        "CF_API_TOKEN",
+    }
+    deny_fragments = ("DEPLOY_TOKEN", "DEPLOY_KEY", "PUBLISH_TOKEN", "CLOUDFLARE_API_TOKEN")
+    for key in list(env):
+        if key in deny_exact or any(fragment in key for fragment in deny_fragments):
+            env.pop(key, None)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml
     # (fallback_providers, toolsets, agent settings, etc.) instead of the root
@@ -8477,12 +8871,20 @@ def rewind_notify_cursor(
 
 def gc_events(
     conn: sqlite3.Connection, *, older_than_seconds: int = 30 * 24 * 3600,
+    dry_run: bool = False,
 ) -> int:
     """Delete task_events rows older than ``older_than_seconds`` for tasks
     in a terminal state (``done`` or ``archived``). Returns the number of
     rows deleted. Running / ready / blocked tasks keep their full event
-    history."""
+    history. ``dry_run`` counts the matching rows without deleting."""
     cutoff = int(time.time()) - int(older_than_seconds)
+    if dry_run:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM task_events WHERE created_at < ? AND task_id IN "
+            "(SELECT id FROM tasks WHERE status IN ('done', 'archived'))",
+            (cutoff,),
+        ).fetchone()
+        return int(row["n"] or 0)
     with write_txn(conn):
         cur = conn.execute(
             "DELETE FROM task_events WHERE created_at < ? AND task_id IN "
@@ -8495,12 +8897,14 @@ def gc_events(
 def gc_worker_logs(
     *, older_than_seconds: int = 30 * 24 * 3600,
     board: Optional[str] = None,
+    dry_run: bool = False,
 ) -> int:
     """Delete worker log files older than ``older_than_seconds``. Returns
     the number of files removed. Kept separate from ``gc_events`` because
     log files live on disk, not in SQLite. Scoped to ``board`` (defaults
     to the active board) — per-board isolation means deleting logs from
-    board A cannot touch board B's logs."""
+    board A cannot touch board B's logs. ``dry_run`` counts the matching
+    files without deleting."""
     log_dir = worker_logs_dir(board=board)
     if not log_dir.exists():
         return 0
@@ -8509,11 +8913,202 @@ def gc_worker_logs(
     for p in log_dir.iterdir():
         try:
             if p.is_file() and p.stat().st_mtime < cutoff:
-                p.unlink()
+                if not dry_run:
+                    p.unlink()
                 removed += 1
         except OSError:
             continue
     return removed
+
+
+# Default retention for archived scratch workspaces under the board's
+# ``artifacts/`` dir. Shared by the CLI flag default and the gateway's
+# ``kanban.workspace_archive_retention_days`` config default.
+WORKSPACE_ARCHIVE_RETENTION_DAYS_DEFAULT = 30
+
+# Statuses whose archived workspaces are eligible for the retention sweep.
+# Same terminal set as gc_events; 'failed'/'cancelled' are included for
+# parity with the active-children queries should those statuses ever land.
+_GC_TERMINAL_STATUSES = ("done", "archived", "failed", "cancelled")
+
+
+def gc_archived_workspaces(
+    conn: sqlite3.Connection,
+    *,
+    older_than_seconds: int = WORKSPACE_ARCHIVE_RETENTION_DAYS_DEFAULT * 24 * 3600,
+    board: Optional[str] = None,
+    dry_run: bool = False,
+) -> dict:
+    """Delete expired archived-workspace dirs under the board's ``artifacts/``.
+
+    :func:`_archive_scratch_workspace` preserves worker deliverables by
+    moving a completed task's scratch dir to ``<board>/artifacts/<task_id>/``
+    — which then grows without bound. This sweep bounds it. A dir is
+    deleted only when ALL of the following hold:
+
+    * its name maps to a task in this board's DB (collision-suffixed
+      archives like ``<task_id>-1`` map back to their task id) whose
+      status is terminal — unknown dirs are never deleted;
+    * it is older than ``older_than_seconds``, where age is measured from
+      the NEWEST of the dir's mtime and the task's ``completed_at``, so a
+      freshly archived dir of a long-done task is kept a full retention
+      window;
+    * it is a real directory (never a symlink) that is a direct child of
+      this board's artifacts root AND a strict descendant of a managed
+      artifacts root per :func:`_managed_artifacts_root_for` — the same
+      containment discipline as :func:`_is_managed_scratch_path`, so the
+      sweep can never ``rmtree`` outside Hermes-managed storage.
+
+    Every deletion is recorded three ways: a log line, a JSON line
+    appended to ``<artifacts_root>/gc-manifest.jsonl`` (ts, board,
+    task_id, status, path, age_days, files, bytes), and a
+    ``workspace_archive_gc`` task event — so what was deleted stays
+    auditable after the dir is gone.
+
+    ``dry_run`` lists would-be deletions in ``removed`` without touching
+    disk, the manifest, or the event log.
+
+    Returns ``{"removed": [entry, ...], "kept": int, "skipped": int,
+    "errors": int}`` — ``kept`` counts dirs retained on purpose (active
+    task or inside the retention window), ``skipped`` counts dirs the
+    sweep refuses to attribute or touch (unknown names, symlinks, stray
+    files, containment failures).
+    """
+    import shutil
+
+    summary: dict = {"removed": [], "kept": 0, "skipped": 0, "errors": 0}
+    slug = _normalize_board_slug(board) or get_current_board()
+    artifacts_root = workspaces_root(slug).parent / "artifacts"
+    try:
+        root_abs = artifacts_root.resolve(strict=False)
+        if not artifacts_root.is_dir():
+            return summary
+        entries = sorted(artifacts_root.iterdir())
+    except OSError:
+        return summary
+    now = int(time.time())
+    cutoff = now - int(older_than_seconds)
+    manifest_path = artifacts_root / "gc-manifest.jsonl"
+    gc_events_to_record: list[tuple[str, dict]] = []
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                # Stray files and symlinks are never swept — rmtree through
+                # a symlink could escape the root. The manifest file itself
+                # lives here too; don't count it as a skip.
+                if entry.name != manifest_path.name:
+                    summary["skipped"] += 1
+                continue
+        except OSError:
+            summary["errors"] += 1
+            continue
+        task_id = entry.name
+        row = conn.execute(
+            "SELECT status, completed_at FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if row is None:
+            m = re.fullmatch(r"(?P<tid>.+)-\d+", entry.name)
+            if m:
+                task_id = m.group("tid")
+                row = conn.execute(
+                    "SELECT status, completed_at FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+        if row is None:
+            summary["skipped"] += 1
+            continue
+        if row["status"] not in _GC_TERMINAL_STATUSES:
+            summary["kept"] += 1
+            continue
+        try:
+            dir_mtime = int(entry.stat().st_mtime)
+        except OSError:
+            summary["errors"] += 1
+            continue
+        newest = max(dir_mtime, int(row["completed_at"] or 0))
+        if newest >= cutoff:
+            summary["kept"] += 1
+            continue
+        try:
+            entry_abs = entry.resolve(strict=False)
+        except OSError:
+            summary["errors"] += 1
+            continue
+        if entry_abs.parent != root_abs or _managed_artifacts_root_for(entry_abs) is None:
+            _log.warning(
+                "kanban gc: refusing to remove %s — outside the managed "
+                "artifacts root", entry,
+            )
+            summary["skipped"] += 1
+            continue
+        files = size = 0
+        try:
+            for f in entry_abs.rglob("*"):
+                try:
+                    if f.is_file() and not f.is_symlink():
+                        files += 1
+                        size += f.stat().st_size
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        record = {
+            "ts": now,
+            "board": slug,
+            "task_id": task_id,
+            "status": row["status"],
+            "path": str(entry_abs),
+            "age_days": round((now - newest) / 86400, 1),
+            "files": files,
+            "bytes": size,
+        }
+        if dry_run:
+            summary["removed"].append(record)
+            continue
+        try:
+            shutil.rmtree(entry_abs)
+        except OSError:
+            _log.warning(
+                "kanban gc: failed to remove archived workspace %s",
+                entry_abs, exc_info=True,
+            )
+            summary["errors"] += 1
+            continue
+        summary["removed"].append(record)
+        gc_events_to_record.append((task_id, record))
+        _log.info(
+            "kanban gc [%s]: removed archived workspace %s "
+            "(task %s, %s, %.1f days old, %d files, %d bytes)",
+            slug, entry_abs, task_id, row["status"],
+            record["age_days"], files, size,
+        )
+        try:
+            with open(manifest_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        except OSError:
+            _log.warning(
+                "kanban gc: could not append deletion record to %s",
+                manifest_path, exc_info=True,
+            )
+    if gc_events_to_record:
+        try:
+            with write_txn(conn):
+                for tid, record in gc_events_to_record:
+                    _append_event(
+                        conn, tid, "workspace_archive_gc",
+                        {
+                            "path": record["path"],
+                            "age_days": record["age_days"],
+                            "files": record["files"],
+                            "bytes": record["bytes"],
+                        },
+                    )
+        except sqlite3.Error:
+            _log.warning(
+                "kanban gc: could not record workspace_archive_gc events",
+                exc_info=True,
+            )
+    return summary
 
 
 # ---------------------------------------------------------------------------

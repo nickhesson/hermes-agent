@@ -1533,11 +1533,11 @@ class TestGitDestructiveOps:
         dangerous, _, _ = detect_dangerous_command(cmd)
         assert dangerous is False
 
-    def test_safe_git_push_not_flagged(self):
-        """Normal push without --force must not be flagged."""
+    def test_plain_git_push_requires_publish_approval(self):
         cmd = "git push origin main"
-        dangerous, _, _ = detect_dangerous_command(cmd)
-        assert dangerous is False
+        dangerous, _, desc = detect_dangerous_command(cmd)
+        assert dangerous is True
+        assert "publish" in desc.lower() or "push" in desc.lower()
 
     def test_git_branch_lowercase_d_also_flagged(self):
         """git branch -d triggers approval too — IGNORECASE is global.
@@ -1576,6 +1576,29 @@ class TestGitDestructiveOps:
         cmd = "git branch --delete feature-branch"
         dangerous, _, _ = detect_dangerous_command(cmd)
         assert dangerous is False
+
+
+class TestPublishCommandApprovalPatterns:
+    def test_wrangler_deploy_requires_approval(self):
+        dangerous, _, desc = detect_dangerous_command("wrangler deploy")
+        assert dangerous is True
+        assert "publish" in desc.lower() or "deploy" in desc.lower()
+
+    def test_npx_wrangler_deploy_requires_approval(self):
+        cmd = "CLOUDFLARE_API_TOKEN=$(op read x) npx --yes wrangler@4 deploy"
+        dangerous, _, desc = detect_dangerous_command(cmd)
+        assert dangerous is True
+        assert "wrangler" in desc.lower() or "deploy" in desc.lower()
+
+    def test_ssh_macbook_deploy_requires_approval(self):
+        dangerous, _, desc = detect_dangerous_command("ssh macbook 'cd ~/Developer/steamticket && ./deploy.sh'")
+        assert dangerous is True
+        assert "ssh" in desc.lower() or "publish" in desc.lower()
+
+    def test_plain_git_push_requires_approval(self):
+        dangerous, _, desc = detect_dangerous_command("git push origin main")
+        assert dangerous is True
+        assert "publish" in desc.lower() or "push" in desc.lower()
 
 
 class TestChmodExecuteCombo:

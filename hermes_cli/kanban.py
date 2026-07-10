@@ -852,12 +852,19 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
 
     # --- gc ---
     p_gc = sub.add_parser(
-        "gc", help="Garbage-collect archived-task workspaces, old events, and old logs",
+        "gc", help="Garbage-collect archived-task workspaces, old events, old logs, "
+                   "and expired workspace archives under the board's artifacts/ dir",
     )
     p_gc.add_argument("--event-retention-days", type=int, default=30,
                       help="Delete task_events older than N days for terminal tasks (default: 30)")
     p_gc.add_argument("--log-retention-days", type=int, default=30,
                       help="Delete worker log files older than N days (default: 30)")
+    p_gc.add_argument("--workspace-archive-retention-days", type=int,
+                      default=kb.WORKSPACE_ARCHIVE_RETENTION_DAYS_DEFAULT,
+                      help="Delete archived workspace dirs (artifacts/<task_id>/) of "
+                           "terminal tasks older than N days (default: %(default)s)")
+    p_gc.add_argument("--dry-run", action="store_true",
+                      help="Report what every phase would delete without deleting anything")
 
     kanban_parser.set_defaults(_kanban_parser=kanban_parser)
     return kanban_parser
@@ -1894,13 +1901,24 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     failed: list[str] = []
     with kb.connect_closing() as conn:
         for tid in ids:
-            if not kb.complete_task(
-                conn, tid,
-                result=args.result,
-                summary=summary,
-                metadata=metadata,
-                expected_run_id=_worker_run_id_for(tid),
-            ):
+            try:
+                ok = kb.complete_task(
+                    conn, tid,
+                    result=args.result,
+                    summary=summary,
+                    metadata=metadata,
+                    expected_run_id=_worker_run_id_for(tid),
+                )
+            except kb.MissingArtifactsError as exc:
+                failed.append(tid)
+                print(
+                    f"cannot complete {tid}: {exc} "
+                    f"(write the files first, use absolute paths, or drop "
+                    f"them from metadata.artifacts)",
+                    file=sys.stderr,
+                )
+                continue
+            if not ok:
                 failed.append(tid)
                 print(f"cannot complete {tid} (unknown id or terminal state)", file=sys.stderr)
             else:
@@ -2700,11 +2718,14 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
 
 
 def _cmd_gc(args: argparse.Namespace) -> int:
-    """Remove scratch workspaces of archived tasks, prune old events, and
-    delete old worker logs."""
+    """Archive-or-remove scratch workspaces of archived tasks, prune old
+    events, delete old worker logs, and sweep expired archived-workspace
+    dirs."""
     import shutil
+    dry_run = bool(getattr(args, "dry_run", False))
     scratch_root = kb.workspaces_root()
     removed_ws = 0
+    archived_ws: list[tuple[str, Path, Path]] = []
     with kb.connect_closing() as conn:
         rows = conn.execute(
             "SELECT id, workspace_kind, workspace_path FROM tasks WHERE status = 'archived'"
@@ -2722,21 +2743,72 @@ def _cmd_gc(args: argparse.Namespace) -> int:
         except ValueError:
             # Safety: never delete outside the scratch root.
             continue
+        if path == scratch_root.resolve():
+            # relative_to accepts the root itself; never treat it as a
+            # task workspace.
+            continue
         if path.exists() and path.is_dir():
-            shutil.rmtree(path, ignore_errors=True)
-            removed_ws += 1
+            if not kb._scratch_dir_is_empty(path):
+                # Same deliverable-preservation policy as task completion
+                # (#33774 follow-up): a non-empty workspace is archived to
+                # the board's artifacts/<task_id>/ dir — the retention
+                # sweep below bounds its lifetime — never hard-deleted.
+                if dry_run:
+                    archived_ws.append((row["id"], path, Path("(dry run)")))
+                else:
+                    archived = kb._archive_scratch_workspace(path, row["id"])
+                    if archived is not None:
+                        archived_ws.append((row["id"], path, archived))
+                    # else: unmanaged path or archive failure — left in
+                    # place, _archive_scratch_workspace already logged.
+            elif not dry_run:
+                shutil.rmtree(path, ignore_errors=True)
+                removed_ws += 1
+            else:
+                removed_ws += 1
+    if archived_ws and not dry_run:
+        # Audit trail: same workspace_archived event the completion-time
+        # archival writes, so `hermes kanban show` explains the move.
+        with kb.connect_closing() as conn:
+            with kb.write_txn(conn):
+                for task_id, src, dst in archived_ws:
+                    kb._append_event(
+                        conn, task_id, "workspace_archived",
+                        {"from": str(src), "to": str(dst), "gc": True},
+                    )
 
     event_days = getattr(args, "event_retention_days", 30)
     log_days = getattr(args, "log_retention_days", 30)
+    archive_days = getattr(
+        args, "workspace_archive_retention_days",
+        kb.WORKSPACE_ARCHIVE_RETENTION_DAYS_DEFAULT,
+    )
     with kb.connect_closing() as conn:
         removed_events = kb.gc_events(
-            conn, older_than_seconds=event_days * 24 * 3600,
+            conn, older_than_seconds=event_days * 24 * 3600, dry_run=dry_run,
+        )
+        archive_summary = kb.gc_archived_workspaces(
+            conn, older_than_seconds=archive_days * 24 * 3600, dry_run=dry_run,
         )
     removed_logs = kb.gc_worker_logs(
-        older_than_seconds=log_days * 24 * 3600,
+        older_than_seconds=log_days * 24 * 3600, dry_run=dry_run,
     )
+    suffix = " (dry run — nothing deleted)" if dry_run else ""
     print(f"GC complete: {removed_ws} workspace(s), "
-          f"{removed_events} event row(s), {removed_logs} log file(s) removed")
+          f"{len(archived_ws)} workspace(s) archived to artifacts/, "
+          f"{removed_events} event row(s), {removed_logs} log file(s), "
+          f"{len(archive_summary['removed'])} archived workspace dir(s) removed"
+          f"{suffix}")
+    for task_id, src, dst in archived_ws:
+        if dry_run:
+            print(f"  would archive {src} (task {task_id})")
+        else:
+            print(f"  archived {src} -> {dst} (task {task_id})")
+    for entry in archive_summary["removed"]:
+        verb = "would remove" if dry_run else "removed"
+        print(f"  {verb} {entry['path']} "
+              f"(task {entry['task_id']}, {entry['status']}, "
+              f"{entry['age_days']}d old, {entry['files']} file(s))")
     return 0
 
 

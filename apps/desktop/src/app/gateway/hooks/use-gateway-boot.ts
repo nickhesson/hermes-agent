@@ -333,6 +333,19 @@ export function useGatewayBoot({
 
     async function boot() {
       try {
+        // Seed the renderer-side profile route before the first backend REST
+        // refreshes fire. Without this, a desktop pinned to a named local
+        // profile can briefly route /api/model/info through "default", leaving
+        // the composer with an empty model/provider even though the primary
+        // backend starts under the named profile.
+        try {
+          const pref = await desktop.profile?.get?.()
+          const profileKey = (pref?.profile ?? '').trim() || 'default'
+          $activeGatewayProfile.set(profileKey)
+        } catch {
+          $activeGatewayProfile.set('default')
+        }
+
         const conn = await desktop.getConnection()
 
         if (cancelled) {

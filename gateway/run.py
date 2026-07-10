@@ -2781,6 +2781,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
     # Class-level defaults so partial construction in tests doesn't
     # blow up on attribute access.
+    _agent_release_executor_init_lock = threading.Lock()
     _running_agents_ts: Dict[str, float] = {}
     _busy_input_mode: str = "interrupt"
     _busy_text_mode: str = "interrupt"
@@ -16177,8 +16178,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         before evicting; ``release_clients`` is idempotent and safe to
         run again after that (the client is already None).
 
-        Cleanup runs on a daemon thread so we never block holding
-        ``_agent_cache_lock`` on slow socket teardown — mirrors the
+        Cleanup runs on the bounded release executor so we never block while
+        holding ``_agent_cache_lock`` on slow socket teardown — mirrors the
         cap-enforcer and idle-sweeper paths.
         """
         _lock = getattr(self, "_agent_cache_lock", None)
@@ -16205,20 +16206,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if id(agent) in running_ids:
             return
 
-        try:
-            threading.Thread(
-                target=self._release_evicted_agent_soft,
-                args=(agent,),
-                daemon=True,
-                name=f"agent-evict-{str(session_key)[:24]}",
-            ).start()
-        except Exception:
-            # If we can't spawn a thread (interpreter shutdown), release
-            # inline as a best-effort fallback.
-            try:
-                self._release_evicted_agent_soft(agent)
-            except Exception:
-                pass
+        self._schedule_agent_release(agent, f"evict:{str(session_key)[:24]}")
 
     @staticmethod
     def _init_cached_agent_for_turn(agent: Any, interrupt_depth: int) -> None:
@@ -16302,7 +16290,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     def _commit_then_release_soft(self, agent: Any, key: str) -> None:
         """Commit end-of-session memory (if warranted), then soft-release.
 
-        Runs on the daemon eviction thread so the memory-provider call and the
+        Runs on the bounded release executor so the memory-provider call and
         client teardown never block the caller's held cache lock. Order matters:
         commit uses the live agent's memory manager before ``release_clients``
         drops the message buffer.
@@ -16339,12 +16327,106 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if hasattr(agent, "_session_messages"):
             agent._session_messages = []
 
+    # Bounded executor for agent-release work.  A thread-per-eviction
+    # design leaks unboundedly when release_clients() hangs on a dead
+    # upstream (socket teardown with no timeout): the 2026-07-01 incident
+    # accumulated ~3600 blocked "agent-evict-*" threads over ~2 days of
+    # cron churn and wedged the whole gateway.  With a fixed pool a hung
+    # teardown costs at most _AGENT_RELEASE_MAX_WORKERS threads, and
+    # saturation is logged instead of silent.
+    _AGENT_RELEASE_MAX_WORKERS = 4
+    _AGENT_RELEASE_MAX_BACKLOG = 256
+
+    def _schedule_agent_release(
+        self,
+        agent: Any,
+        reason: str = "",
+        *,
+        release_target: Optional[Callable[[Any], None]] = None,
+    ) -> None:
+        """Schedule a soft agent release on the shared bounded executor.
+
+        Replaces the previous thread-per-eviction pattern at all call
+        sites (cache cap, idle sweep, explicit evict, cross-process
+        evict).  Falls back to inline release if the executor is gone
+        (interpreter shutdown).  If the backlog exceeds
+        _AGENT_RELEASE_MAX_BACKLOG (every worker hung and work piling
+        up), the release is dropped with an error — leaking one agent's
+        sockets is preferable to unbounded memory growth.
+
+        ``release_target`` lets callers preserve required pre-release work
+        while still using this bounded executor.  When omitted, the standard
+        soft-release path runs.
+        """
+        if agent is None:
+            return
+        ex = getattr(self, "_agent_release_executor", None)
+        if ex is None:
+            with self.__class__._agent_release_executor_init_lock:
+                ex = getattr(self, "_agent_release_executor", None)
+                if ex is None:
+                    ex = concurrent.futures.ThreadPoolExecutor(
+                        max_workers=self._AGENT_RELEASE_MAX_WORKERS,
+                        thread_name_prefix="agent-release",
+                    )
+                    self._agent_release_executor = ex
+                    self._agent_release_backlog = 0
+                    self._agent_release_backlog_lock = threading.Lock()
+        with self._agent_release_backlog_lock:
+            if self._agent_release_backlog >= self._AGENT_RELEASE_MAX_BACKLOG:
+                logger.error(
+                    "Agent-release backlog full (%d); dropping release for %s — "
+                    "workers likely hung in socket/memory-provider teardown.",
+                    self._agent_release_backlog, reason or "evicted agent",
+                )
+                return
+            self._agent_release_backlog += 1
+            backlog = self._agent_release_backlog
+        if backlog > self._AGENT_RELEASE_MAX_WORKERS:
+            logger.warning(
+                "Agent-release executor saturated (backlog=%d, workers=%d) "
+                "scheduling %s — a teardown may be hung.",
+                backlog, self._AGENT_RELEASE_MAX_WORKERS, reason or "release",
+            )
+
+        target = (
+            release_target
+            if release_target is not None
+            else self._release_evicted_agent_soft
+        )
+
+        def _run() -> None:
+            start = time.time()
+            try:
+                target(agent)
+            finally:
+                with self._agent_release_backlog_lock:
+                    self._agent_release_backlog -= 1
+                elapsed = time.time() - start
+                if elapsed > 60:
+                    logger.warning(
+                        "Agent release (%s) took %.0fs — teardown is "
+                        "abnormally slow; check memory-provider/upstream health.",
+                        reason or "evict", elapsed,
+                    )
+
+        try:
+            ex.submit(_run)
+        except RuntimeError:
+            # Executor shut down (interpreter exit) — inline best effort.
+            with self._agent_release_backlog_lock:
+                self._agent_release_backlog -= 1
+            try:
+                target(agent)
+            except Exception:
+                pass
+
     def _enforce_agent_cache_cap(self) -> None:
         """Evict oldest cached agents when cache exceeds _AGENT_CACHE_MAX_SIZE.
 
         Must be called with _agent_cache_lock held.  Resource cleanup
-        (memory provider shutdown, tool resource close) is scheduled
-        on a daemon thread so the caller doesn't block on slow teardown
+        (memory provider shutdown, tool resource close) is scheduled on the
+        bounded release executor so the caller doesn't block on slow teardown
         while holding the cache lock.
 
         Agents currently in _running_agents are SKIPPED — their clients,
@@ -16409,24 +16491,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
             if agent is not None:
                 # Commit end-of-session memory extraction, then soft-release,
-                # both on the daemon thread so the (possibly network-bound)
-                # provider call never blocks the held cache lock. The commit
+                # both on the bounded executor so the (possibly network-bound)
+                # provider call never blocks the held cache lock or recreates
+                # the unbounded thread-per-eviction failure mode. The commit
                 # only fires for finalizable-not-yet-expired sessions whose
                 # agent would otherwise vanish before the expiry watcher can
                 # fire on_session_end (#11205, LRU-cap variant).
-                threading.Thread(
-                    target=self._commit_then_release_soft,
-                    args=(agent, key),
-                    daemon=True,
-                    name=f"agent-cache-evict-{key[:24]}",
-                ).start()
+                self._schedule_agent_release(
+                    agent,
+                    f"cap:{key[:24]}",
+                    release_target=lambda evicted_agent, key=key: (
+                        self._commit_then_release_soft(evicted_agent, key)
+                    ),
+                )
 
     def _sweep_idle_cached_agents(self) -> int:
         """Evict cached agents whose AIAgent has been idle > _AGENT_CACHE_IDLE_TTL_SECS.
 
         Safe to call from the session expiry watcher without holding the
         cache lock — acquires it internally.  Returns the number of entries
-        evicted.  Resource cleanup is scheduled on daemon threads.
+        evicted.  Resource cleanup is scheduled on the bounded release executor.
 
         Agents currently in _running_agents are SKIPPED for the same reason
         as _enforce_agent_cache_cap: tearing down an active turn's clients
@@ -16501,12 +16585,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 "Agent cache idle-TTL evict: session=%s (idle=%.0fs)",
                 key, now - getattr(agent, "_last_activity_ts", now),
             )
-            threading.Thread(
-                target=self._release_evicted_agent_soft,
-                args=(agent,),
-                daemon=True,
-                name=f"agent-cache-idle-{key[:24]}",
-            ).start()
+            self._schedule_agent_release(agent, f"idle:{key[:24]}")
         return len(to_evict)
 
     # ------------------------------------------------------------------
@@ -18167,24 +18246,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
 
             # Lock released — now schedule cleanup of any cross-process-evicted
-            # agent on a daemon thread so memory-provider shutdown / socket
-            # teardown never blocks the gateway event loop or the cache lock
-            # the session-expiry watcher needs (#52197).
+            # agent on the bounded release executor so memory-provider shutdown
+            # / socket teardown never blocks the gateway event loop or the cache
+            # lock the session-expiry watcher needs (#52197).
             if _xproc_evicted_agent is not None:
-                try:
-                    threading.Thread(
-                        target=self._release_evicted_agent_soft,
-                        args=(_xproc_evicted_agent,),
-                        daemon=True,
-                        name=f"agent-xproc-evict-{str(session_key)[:24]}",
-                    ).start()
-                except Exception:
-                    # Interpreter shutdown or thread-spawn failure — release
-                    # inline as a best-effort fallback.
-                    try:
-                        self._release_evicted_agent_soft(_xproc_evicted_agent)
-                    except Exception:
-                        pass
+                self._schedule_agent_release(
+                    _xproc_evicted_agent, f"xproc:{str(session_key)[:24]}"
+                )
 
             if agent is None:
                 # Config changed or first message — create fresh agent

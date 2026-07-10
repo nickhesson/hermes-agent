@@ -319,6 +319,7 @@ from hermes_cli.subcommands.pairing import build_pairing_parser
 from hermes_cli.subcommands.plugins import build_plugins_parser
 from hermes_cli.subcommands.mcp import build_mcp_parser
 from hermes_cli.subcommands.claw import build_claw_parser
+from hermes_cli.autonomy.cli import add_parser as build_autonomy_parser, cmd_autonomy
 
 
 def _require_tty(command_name: str) -> None:
@@ -369,6 +370,20 @@ def _apply_profile_override() -> None:
         try:
             mcp_index = argv.index("mcp", 0, index)
             argv.index("add", mcp_index + 1, index)
+        except ValueError:
+            return False
+        return True
+
+    def _inside_autonomy_snapshot_args(index: int) -> bool:
+        """True when --profile belongs to `hermes autonomy snapshot`.
+
+        The autonomy snapshot command intentionally has its own required
+        --profile option because it reads that profile's kanban.db but must not
+        route the whole Hermes runtime into the live profile.
+        """
+        try:
+            autonomy_index = argv.index("autonomy", 0, index)
+            argv.index("snapshot", autonomy_index + 1, index)
         except ValueError:
             return False
         return True
@@ -424,6 +439,12 @@ def _apply_profile_override() -> None:
             break
         if arg == "--args" and _inside_mcp_add_args(i):
             break
+        if arg in {"--profile", "-p"} and i + 1 < len(argv) and _inside_autonomy_snapshot_args(i):
+            i += 2
+            continue
+        if arg.startswith("--profile=") and _inside_autonomy_snapshot_args(i):
+            i += 1
+            continue
         if arg in {"--profile", "-p"} and i + 1 < len(argv):
             profile_name = argv[i + 1]
             consume = 2
@@ -12282,7 +12303,7 @@ def _build_provider_choices() -> list[str]:
 # to parse.
 _BUILTIN_SUBCOMMANDS = frozenset(
     {
-        "acp", "auth", "backup", "bundles", "checkpoints", "claw", "completion",
+        "acp", "auth", "autonomy", "backup", "bundles", "checkpoints", "claw", "completion",
         "computer-use",
         "config", "console", "cron", "curator", "dashboard", "serve", "debug", "doctor",
         "dump", "fallback", "gateway", "hooks", "import", "insights",
@@ -13072,6 +13093,11 @@ def main():
 
     kanban_parser = _build_kanban_parser(subparsers)
     kanban_parser.set_defaults(func=cmd_kanban)
+
+    # =========================================================================
+    # autonomy command — read-only control-plane snapshots
+    # =========================================================================
+    build_autonomy_parser(subparsers, cmd_autonomy=cmd_autonomy)
 
     # =========================================================================
     # project command — named, multi-folder workspaces

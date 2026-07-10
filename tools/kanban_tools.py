@@ -630,6 +630,20 @@ def _handle_complete(args: dict, **kw) -> str:
                     created_cards=created_cards,
                     expected_run_id=_worker_run_id(tid),
                 )
+            except kb.MissingArtifactsError as missing_err:
+                # Same contract as the created_cards gate below: the
+                # task was NOT mutated, so the worker can retry. Spell
+                # that out so the model doesn't treat the tool_error as
+                # a terminal failure (#22923).
+                return tool_error(
+                    f"kanban_complete blocked: these claimed artifact "
+                    f"paths do not exist on disk: "
+                    f"{', '.join(missing_err.missing)}. "
+                    f"Your task is still in-flight (no state change). "
+                    f"Write the files first, fix the paths (use absolute "
+                    f"paths), or drop them from artifacts. Do NOT claim "
+                    f"deliverables you did not actually create."
+                )
             except kb.HallucinatedCardsError as hall_err:
                 # Structured rejection — surface the phantom ids so the
                 # worker can retry with a corrected list or drop the
@@ -1276,9 +1290,15 @@ KANBAN_COMPLETE_SCHEMA = {
                     "else uploads as a file) so the deliverable "
                     "lands with the completion notification. Skip "
                     "intermediate scratch files and references that "
-                    "are not the deliverable. The path must exist "
-                    "on disk when the notifier runs; missing files "
-                    "are silently skipped."
+                    "are not the deliverable. Every listed path is "
+                    "verified at completion time: a path that does "
+                    "not exist on disk blocks the completion, so "
+                    "only list files you actually wrote. Files in "
+                    "your scratch workspace are preserved — the "
+                    "workspace is archived to the board's "
+                    "artifacts/<task_id>/ dir when the task "
+                    "completes, and recorded paths are rewritten to "
+                    "the archived location."
                 ),
             },
             "board": _board_schema_prop(),

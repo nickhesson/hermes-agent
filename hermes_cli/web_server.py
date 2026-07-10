@@ -412,12 +412,37 @@ def should_require_auth(host: str, allow_public: bool = False) -> bool:
     return host not in _LOOPBACK_HOST_VALUES
 
 
-def _is_accepted_host(host_header: str, bound_host: str) -> bool:
+def _host_only(value: str) -> str:
+    """Return the lowercase host portion from a Host header / netloc value."""
+    h = (value or "").strip()
+    if h.startswith("["):
+        # IPv6 bracketed — port (if any) follows "]:"
+        close = h.find("]")
+        if close != -1:
+            return h[1:close].lower()
+        return h.strip("[]").lower()
+    return (h.rsplit(":", 1)[0] if ":" in h else h).lower()
+
+
+def _public_url_host(public_url: str) -> str:
+    """Extract host from HERMES_DASHBOARD_PUBLIC_URL, if it is usable."""
+    try:
+        parsed = urllib.parse.urlparse(public_url or "")
+    except Exception:
+        return ""
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return _host_only(parsed.netloc)
+
+
+def _is_accepted_host(host_header: str, bound_host: str, public_url: str = "") -> bool:
     """True if the Host header targets the interface we bound to.
 
     Accepts:
     - Exact bound host (with or without port suffix)
     - Loopback aliases when bound to loopback
+    - The configured dashboard public URL host when bound to loopback behind
+      a trusted reverse proxy such as Tailscale Serve
     - Any host when bound to 0.0.0.0 (explicit opt-in to non-loopback,
       no protection possible at this layer)
     """
@@ -429,17 +454,7 @@ def _is_accepted_host(host_header: str, bound_host: str) -> bool:
     # Plain hosts/v4:
     #   localhost:9119
     #   127.0.0.1:9119
-    h = host_header.strip()
-    if h.startswith("["):
-        # IPv6 bracketed — port (if any) follows "]:"
-        close = h.find("]")
-        if close != -1:
-            host_only = h[1:close]  # strip brackets
-        else:
-            host_only = h.strip("[]")
-    else:
-        host_only = h.rsplit(":", 1)[0] if ":" in h else h
-    host_only = host_only.lower()
+    host_only = _host_only(host_header)
 
     # 0.0.0.0 bind means operator explicitly opted into all-interfaces
     # (requires --insecure per web_server.start_server). No Host-layer
@@ -450,7 +465,8 @@ def _is_accepted_host(host_header: str, bound_host: str) -> bool:
     # Loopback bind: accept the loopback names
     bound_lc = bound_host.lower()
     if bound_lc in _LOOPBACK_HOST_VALUES:
-        return host_only in _LOOPBACK_HOST_VALUES
+        public_host = _public_url_host(public_url)
+        return host_only in _LOOPBACK_HOST_VALUES or (bool(public_host) and host_only == public_host)
 
     # Explicit non-loopback bind: require exact host match
     return host_only == bound_lc
@@ -473,7 +489,8 @@ async def host_header_middleware(request: Request, call_next):
     bound_host = getattr(app.state, "bound_host", None)
     if bound_host:
         host_header = request.headers.get("host", "")
-        if not _is_accepted_host(host_header, bound_host):
+        public_url = os.environ.get("HERMES_DASHBOARD_PUBLIC_URL", "")
+        if not _is_accepted_host(host_header, bound_host, public_url):
             return JSONResponse(
                 status_code=400,
                 content={
@@ -14292,8 +14309,10 @@ def _ws_host_origin_reason(ws: "WebSocket") -> Optional[str]:
     if not bound_host:
         return None
 
+    public_url = os.environ.get("HERMES_DASHBOARD_PUBLIC_URL", "")
+
     host_header = ws.headers.get("host", "")
-    if not _is_accepted_host(host_header, bound_host):
+    if not _is_accepted_host(host_header, bound_host, public_url):
         return f"host_mismatch host={host_header or '?'} bound={bound_host}"
 
     origin = ws.headers.get("origin", "")
@@ -14310,7 +14329,7 @@ def _ws_host_origin_reason(ws: "WebSocket") -> Optional[str]:
     if not parsed.netloc:
         return f"origin_mismatch origin={origin} bound={bound_host}"
 
-    if not _is_accepted_host(parsed.netloc, bound_host):
+    if not _is_accepted_host(parsed.netloc, bound_host, public_url):
         return f"origin_mismatch origin={origin} bound={bound_host}"
     return None
 

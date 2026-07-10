@@ -712,7 +712,14 @@ DANGEROUS_PATTERNS = [
     # `--help`, which git special-cases before mode resolution.
     (r'\bgit\s+reset\s+--h(?:a(?:r(?:d)?)?)?\b', "git reset --hard (destroys uncommitted changes)"),
     (r'\bgit\s+push\b.*--forc[a-z]*\b', "git force push (rewrites remote history)"),
+    # Publish/deploy operations must pause for a human approval gate. These
+    # are intentionally broader than destructive-only checks: even a plain
+    # publish can mutate production or public state.
     (r'\bgit\s+push\b.*-f\b', "git force push short flag (rewrites remote history)"),
+    (r'\bgit\s+push\b', "git push / publish requires approval"),
+    (r'\bwrangler\b[^;|&\n]*\bdeploy\b', "wrangler deploy / publish requires approval"),
+    (r'\bnpx\b[^;|&\n]*\bwrangler(?:@[\w.\-]+)?\b[^;|&\n]*\bdeploy\b', "npx wrangler deploy / publish requires approval"),
+    (r'\bssh\b[^\n]*\bmacbook\b[^\n]*', "ssh MacBook publish/deploy requires approval"),
     (r'\bgit\s+clean\s+-[^\s]*f', "git clean with force (deletes untracked files)"),
     (r'\bgit\s+branch\s+-D\b', "git branch force delete"),
     # `-D` is shorthand for `-d --force`; the long-flag spellings

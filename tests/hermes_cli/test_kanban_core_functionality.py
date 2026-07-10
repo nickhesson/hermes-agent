@@ -886,6 +886,138 @@ def test_cli_gc_reports_counts(kanban_home):
     assert "GC complete" in out
 
 
+def _make_expired_workspace_archive(*, days=45):
+    """Complete a task with a deliverable, then backdate its archive dir
+    and completed_at past the retention window. Returns (task_id, dir)."""
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="old deliverable")
+        task = kb.get_task(conn, tid)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, tid, ws)
+        (ws / "report.md").write_text("findings\n", encoding="utf-8")
+        kb.complete_task(conn, tid, result="ok")
+        archived = kb.workspaces_root().parent / "artifacts" / tid
+        assert archived.is_dir()
+        past = time.time() - days * 24 * 3600
+        os.utime(archived, (past, past))
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET completed_at = ? WHERE id = ?",
+                (int(past), tid),
+            )
+    finally:
+        conn.close()
+    return tid, archived
+
+
+def test_cli_gc_sweeps_expired_workspace_archives(kanban_home):
+    tid, archived = _make_expired_workspace_archive()
+    out = run_slash("gc")
+    assert "1 archived workspace dir(s) removed" in out
+    assert tid in out
+    assert not archived.exists()
+
+
+def test_cli_gc_dry_run_deletes_nothing(kanban_home):
+    tid, archived = _make_expired_workspace_archive()
+    out = run_slash("gc --dry-run")
+    assert "dry run" in out
+    assert "would remove" in out and tid in out
+    assert archived.is_dir(), "--dry-run must not delete anything"
+    # A real run afterwards does delete it.
+    out = run_slash("gc")
+    assert "1 archived workspace dir(s) removed" in out
+    assert not archived.exists()
+
+
+def test_cli_gc_workspace_archive_retention_flag(kanban_home):
+    tid, archived = _make_expired_workspace_archive(days=10)
+    out = run_slash("gc")  # default 30-day window keeps it
+    assert "0 archived workspace dir(s) removed" in out
+    assert archived.is_dir()
+    out = run_slash("gc --workspace-archive-retention-days 7")
+    assert "1 archived workspace dir(s) removed" in out
+    assert not archived.exists()
+
+
+def test_cli_gc_archives_nonempty_archived_task_workspace(kanban_home):
+    """gc must archive (not delete) a non-empty workspace of an archived
+    task — same deliverable-preservation policy as task completion — and
+    the fresh archive must survive the retention sweep in the SAME run
+    even when the workspace content is older than the window."""
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="archived with deliverable")
+        task = kb.get_task(conn, tid)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, tid, ws)
+        (ws / "brief.md").write_text("deliverable\n", encoding="utf-8")
+        kb.archive_task(conn, tid)
+    finally:
+        conn.close()
+    # Content predates the retention window (never-completed task, so no
+    # completed_at either): only the archival-time mtime stamp protects it.
+    past = time.time() - 45 * 24 * 3600
+    os.utime(ws, (past, past))
+
+    out = run_slash("gc")
+
+    assert "1 workspace(s) archived to artifacts/" in out
+    assert "0 archived workspace dir(s) removed" in out
+    assert not ws.exists()
+    archived_dir = kb.workspaces_root().parent / "artifacts" / tid
+    assert (archived_dir / "brief.md").read_text(encoding="utf-8") == "deliverable\n"
+    conn = kb.connect()
+    try:
+        evts = [
+            e for e in kb.list_events(conn, tid)
+            if e.kind == "workspace_archived"
+        ]
+    finally:
+        conn.close()
+    assert len(evts) == 1
+    assert evts[0].payload.get("gc") is True
+    assert evts[0].payload["to"] == str(archived_dir)
+
+
+def test_cli_gc_dry_run_previews_archived_task_archival(kanban_home):
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="preview")
+        task = kb.get_task(conn, tid)
+        ws = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, tid, ws)
+        (ws / "keep.md").write_text("x\n", encoding="utf-8")
+        kb.archive_task(conn, tid)
+    finally:
+        conn.close()
+
+    out = run_slash("gc --dry-run")
+
+    assert "1 workspace(s) archived to artifacts/" in out
+    assert "would archive" in out
+    assert (ws / "keep.md").exists(), "--dry-run must not move anything"
+
+
+def test_cli_gc_still_removes_empty_archived_task_workspace(kanban_home):
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="empty ws")
+        task = kb.get_task(conn, tid)
+        ws = kb.resolve_workspace(task)  # created empty
+        kb.set_workspace_path(conn, tid, ws)
+        kb.archive_task(conn, tid)
+    finally:
+        conn.close()
+
+    out = run_slash("gc")
+
+    assert "GC complete: 1 workspace(s)," in out
+    assert "0 workspace(s) archived" in out
+    assert not ws.exists()
+
+
 # ---------------------------------------------------------------------------
 # run_slash parity — every verb returns a sensible, non-crashy string
 # ---------------------------------------------------------------------------
@@ -3759,8 +3891,10 @@ def test_gateway_dispatcher_disables_corrupt_board_without_traceback(
     # skips the dispatch connect because the corrupt board fingerprint is
     # disabled, but the ready/review probes still each connect. PR f55d94a1e
     # added the review-column probe alongside the existing ready-column
-    # probe, bumping this from 3 → 5.
-    assert calls["connect"] == 5
+    # probe, bumping this from 3 → 5. The workspace-archive retention sweep
+    # (daily, first run on the first tick) adds one more connect — its
+    # corrupt-DB failure must stay a quiet warning, hence 5 → 6.
+    assert calls["connect"] == 6
 
 
 def test_gateway_dispatcher_retries_corrupt_board_after_quarantine(
@@ -4409,7 +4543,14 @@ def test_detect_crashed_workers_protocol_violation_auto_blocks(kanban_home):
     against small local models (gemma4-e2b q4) where the model writes
     the answer as plain text and the CLI exits rc=0 cleanly.
     """
-    import hermes_cli.kanban_db as _kb
+    # Reuse the module-level `kb` binding rather than re-importing.
+    # A sibling test file's fixture (isolated_kanban_home in
+    # test_kanban_cli_dispatch_passthrough.py) deletes hermes_cli.* from
+    # sys.modules mid-suite; a fresh `import ... as _kb` here would bind to
+    # a *different* module object than `kb` (module-level import at the top
+    # of this file), splitting the `_recent_worker_exits` global between
+    # the two and causing _classify_worker_exit to see it as empty.
+    _kb = kb
     conn = kb.connect()
     try:
         tid = kb.create_task(conn, title="quiet", assignee="worker")

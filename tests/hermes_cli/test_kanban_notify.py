@@ -602,6 +602,11 @@ async def test_notifier_artifact_delivery_skips_missing_files(kanban_home, tmp_p
 
     real_pdf = tmp_path / "real.pdf"
     real_pdf.write_bytes(b"%PDF-fake")
+    # Exists at completion time (so the completion artifact gate passes),
+    # deleted before the notifier runs — files can vanish in the window
+    # between completion and delivery.
+    vanished_pdf = tmp_path / "vanishes-before-delivery.pdf"
+    vanished_pdf.write_bytes(b"%PDF-fake")
 
     conn = kb.connect()
     try:
@@ -614,11 +619,13 @@ async def test_notifier_artifact_delivery_skips_missing_files(kanban_home, tmp_p
     os.environ["HERMES_KANBAN_TASK"] = tid
     try:
         kt._handle_complete({
-            "summary": "one real, one ghost",
-            "artifacts": [str(real_pdf), "/tmp/definitely-does-not-exist.pdf"],
+            "summary": "one real, one about to vanish",
+            "artifacts": [str(real_pdf), str(vanished_pdf)],
         })
     finally:
         os.environ.pop("HERMES_KANBAN_TASK", None)
+
+    vanished_pdf.unlink()
 
     runner = object.__new__(GatewayRunner)
     runner._running = True
