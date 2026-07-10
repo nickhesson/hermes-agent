@@ -528,6 +528,46 @@ class TestAuth:
 
 
 # ---------------------------------------------------------------------------
+# Kanban human-approval gate (_kanban_human_approved)
+#
+# This is a separate credential from the general API_SERVER_KEY bearer token.
+# Authenticating the caller must never implicitly approve a protected kanban
+# transition; the dedicated header must match a configured approval key.
+# ---------------------------------------------------------------------------
+
+
+class TestKanbanHumanApproved:
+    def test_no_key_configured_never_approves(self, monkeypatch):
+        monkeypatch.delenv("API_SERVER_HUMAN_APPROVAL_KEY", raising=False)
+        adapter = APIServerAdapter(PlatformConfig(enabled=True))
+        mock_request = MagicMock()
+        mock_request.headers = {"X-Hermes-Human-Approval": "anything"}
+        assert adapter._kanban_human_approved(mock_request) is False
+
+    def test_wrong_header_not_approved(self):
+        adapter = APIServerAdapter(PlatformConfig(
+            enabled=True,
+            extra={"human_approval_key": "approve-me-123456"},
+        ))
+        mock_request = MagicMock()
+        mock_request.headers = {"X-Hermes-Human-Approval": "wrong-token"}
+        assert adapter._kanban_human_approved(mock_request) is False
+
+    def test_bearer_api_key_alone_does_not_imply_approval(self):
+        adapter = APIServerAdapter(PlatformConfig(
+            enabled=True,
+            extra={
+                "key": "sk-caller-token",
+                "human_approval_key": "approve-me-123456",
+            },
+        ))
+        mock_request = MagicMock()
+        mock_request.headers = {"Authorization": "Bearer sk-caller-token"}
+        assert adapter._check_auth(mock_request) is None
+        assert adapter._kanban_human_approved(mock_request) is False
+
+
+# ---------------------------------------------------------------------------
 # Concurrency cap (gateway.api_server.max_concurrent_runs) — #7483
 # ---------------------------------------------------------------------------
 
