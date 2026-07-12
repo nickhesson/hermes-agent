@@ -890,16 +890,18 @@ class SessionDB:
     _WRITE_RETRY_MAX_S = 0.150   # 150ms
     # Attempt a PASSIVE WAL checkpoint every N successful writes.
     _CHECKPOINT_EVERY_N_WRITES = 50
-    # Merge fragmented FTS5 segments every N successful writes. The message
-    # triggers append one segment per insert; left unmaintained these grow
-    # into tens of thousands of segments, so every MATCH must scan them all
-    # and every insert pays a growing automerge cost — which lengthens the
-    # write-lock hold time and starves competing writers (gateway + cron
-    # processes share one state.db), surfacing as "database is locked".
-    # 'optimize' is a no-op once the index is already merged, so an idle DB
-    # pays almost nothing; the cadence is deliberately coarse so the one-off
-    # merge cost is amortised far below the checkpoint cadence.
-    _OPTIMIZE_EVERY_N_WRITES = 1000
+    # Perform a *bounded* FTS5 merge every N successful writes. A full
+    # ``optimize`` rewrites all outstanding segments and can hold this
+    # process-wide lock for minutes on multi-GB state databases, freezing the
+    # gateway event loop when an intake callback needs a synchronous read.
+    # Positive FTS5 ``merge`` limits work to roughly N index pages, retaining
+    # incremental maintenance without an unbounded live-path pause.
+    _FTS_MERGE_EVERY_N_WRITES = 1000
+    _FTS_MERGE_MAX_PAGES = 32
+    # Telegram gateway intake currently performs these small lookups from a
+    # synchronous callback on the asyncio loop. Prefer a missed recovery hint
+    # over freezing all gateway HTTP/platform traffic behind DB maintenance.
+    _TOPIC_READ_LOCK_TIMEOUT_S = 0.05
 
     def __init__(self, db_path: Path = None, read_only: bool = False):
         self.db_path = db_path or DEFAULT_DB_PATH
@@ -1172,8 +1174,8 @@ class SessionDB:
                 self._write_count += 1
                 if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
                     self._try_wal_checkpoint()
-                if self._write_count % self._OPTIMIZE_EVERY_N_WRITES == 0:
-                    self._try_optimize_fts()
+                if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
+                    self._try_merge_fts()
                 return result
             except sqlite3.OperationalError as exc:
                 err_msg = str(exc).lower()
@@ -1224,19 +1226,16 @@ class SessionDB:
         except Exception:
             pass  # Best effort — never fatal.
 
-    def _try_optimize_fts(self) -> None:
-        """Best-effort FTS5 segment merge. Never raises.
+    def _try_merge_fts(self) -> None:
+        """Best-effort bounded FTS5 segment merge. Never raises.
 
-        Runs on the ``_OPTIMIZE_EVERY_N_WRITES`` cadence from the write hot
-        path (off the lock — ``optimize_fts`` re-acquires ``self._lock``
-        itself, mirroring ``_try_wal_checkpoint``). ``read_only`` connections
-        never reach the write path, so this is implicitly skipped for them.
-        Once the index is merged the 'optimize' command is close to free, so
-        the steady-state cost is negligible; the expensive case is only the
-        first merge of a long-neglected index.
+        Runs on the ``_FTS_MERGE_EVERY_N_WRITES`` cadence from the write hot
+        path. ``merge_fts`` re-acquires ``self._lock`` independently and limits
+        work to roughly ``_FTS_MERGE_MAX_PAGES`` per index. Read-only
+        connections never reach the write path, so this is implicitly skipped.
         """
         try:
-            self.optimize_fts()
+            self.merge_fts(max_pages=self._FTS_MERGE_MAX_PAGES)
         except Exception:
             pass  # Best effort — never fatal.
 
@@ -5856,7 +5855,10 @@ class SessionDB:
 
     def is_telegram_topic_mode_enabled(self, *, chat_id: str, user_id: str) -> bool:
         """Return whether Telegram DM topic mode is enabled for this chat/user."""
-        with self._lock:
+        if not self._lock.acquire(timeout=self._TOPIC_READ_LOCK_TIMEOUT_S):
+            logger.debug("Telegram topic-mode read skipped: state DB lock busy")
+            return False
+        try:
             try:
                 row = self._conn.execute(
                     """
@@ -5867,6 +5869,8 @@ class SessionDB:
                 ).fetchone()
             except sqlite3.OperationalError:
                 return False
+        finally:
+            self._lock.release()
         if row is None:
             return False
         enabled = row["enabled"] if isinstance(row, sqlite3.Row) else row[0]
@@ -5879,7 +5883,10 @@ class SessionDB:
         thread_id: str,
     ) -> Optional[Dict[str, Any]]:
         """Return the session binding for a Telegram DM topic, if present."""
-        with self._lock:
+        if not self._lock.acquire(timeout=self._TOPIC_READ_LOCK_TIMEOUT_S):
+            logger.debug("Telegram topic-binding read skipped: state DB lock busy")
+            return None
+        try:
             try:
                 row = self._conn.execute(
                     """
@@ -5890,6 +5897,8 @@ class SessionDB:
                 ).fetchone()
             except sqlite3.OperationalError:
                 return None
+        finally:
+            self._lock.release()
         return dict(row) if row else None
 
     def list_telegram_topic_bindings_for_chat(
@@ -5902,7 +5911,10 @@ class SessionDB:
         Read-only; returns [] if the bindings table doesn't exist yet
         (does not trigger the topic-mode migration).
         """
-        with self._lock:
+        if not self._lock.acquire(timeout=self._TOPIC_READ_LOCK_TIMEOUT_S):
+            logger.debug("Telegram topic-binding list skipped: state DB lock busy")
+            return []
+        try:
             try:
                 rows = self._conn.execute(
                     "SELECT * FROM telegram_dm_topic_bindings "
@@ -5911,6 +5923,8 @@ class SessionDB:
                 ).fetchall()
             except sqlite3.OperationalError:
                 return []
+        finally:
+            self._lock.release()
         return [dict(row) for row in rows]
 
     def get_telegram_topic_binding_by_session(
@@ -6229,6 +6243,33 @@ class SessionDB:
                         "FTS optimize failed for %s: %s", tbl, exc
                     )
         return optimized
+
+    def merge_fts(self, *, max_pages: int = 32) -> int:
+        """Perform bounded incremental maintenance on available FTS5 indexes.
+
+        Unlike :meth:`optimize_fts`, a positive FTS5 ``merge`` command stops
+        after writing roughly ``max_pages`` index pages. This makes it suitable
+        for the live write cadence; full optimize remains available for an
+        explicit offline maintenance window.
+
+        Returns the number of FTS indexes for which a merge was requested.
+        """
+        if max_pages < 1:
+            raise ValueError("max_pages must be >= 1")
+        merged = 0
+        with self._lock:
+            for tbl in self._FTS_TABLES:
+                if not self._fts_table_exists(tbl):
+                    continue
+                try:
+                    self._conn.execute(
+                        f"INSERT INTO {tbl}({tbl}, rank) VALUES('merge', ?)",
+                        (int(max_pages),),
+                    )
+                    merged += 1
+                except sqlite3.OperationalError as exc:
+                    logger.warning("FTS bounded merge failed for %s: %s", tbl, exc)
+        return merged
 
     def vacuum(self) -> int:
         """Run VACUUM to reclaim disk space after large deletes.

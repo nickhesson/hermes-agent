@@ -2965,6 +2965,37 @@ class TestSchemaInit:
         assert db.get_meta("telegram_dm_topic_schema_version") == "2"
         db.close()
 
+    def test_telegram_topic_mode_read_fails_open_when_process_lock_is_busy(self, db):
+        """Gateway intake must not block the event loop behind DB maintenance."""
+        import threading
+
+        db._TOPIC_READ_LOCK_TIMEOUT_S = 0.05
+        lock_held = threading.Event()
+        release_lock = threading.Event()
+
+        def _hold_process_lock():
+            with db._lock:
+                lock_held.set()
+                release_lock.wait(timeout=1.0)
+
+        holder = threading.Thread(target=_hold_process_lock)
+        holder.start()
+        assert lock_held.wait(timeout=1.0)
+        started = time.monotonic()
+        try:
+            enabled = db.is_telegram_topic_mode_enabled(
+                chat_id="208214988",
+                user_id="208214988",
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            release_lock.set()
+            holder.join(timeout=1.0)
+
+        assert not holder.is_alive()
+        assert enabled is False
+        assert elapsed < 0.50
+
     def test_telegram_topic_binding_refuses_to_relink_session_to_another_topic(self, tmp_path):
         db = SessionDB(db_path=tmp_path / "state.db")
         db.create_session(
@@ -4143,6 +4174,25 @@ class TestOptimizeFts:
         db.append_message(session_id="s1", role="user", content="hello world")
         assert db.optimize_fts() == 2
 
+    def test_bounded_merge_preserves_search(self, db):
+        """The live-safe merge command is accepted by SQLite and is layout-only."""
+        db.create_session(session_id="s1", source="cli")
+        for i in range(20):
+            db.append_message(
+                session_id="s1",
+                role="user",
+                content=f"bounded needle message {i}",
+            )
+        before = db.search_messages("bounded")
+        assert db.merge_fts(max_pages=8) == 2
+        after = db.search_messages("bounded")
+        assert [row["id"] for row in after] == [row["id"] for row in before]
+        assert [row["snippet"] for row in after] == [row["snippet"] for row in before]
+
+    def test_bounded_merge_rejects_nonpositive_limit(self, db):
+        with pytest.raises(ValueError, match="max_pages"):
+            db.merge_fts(max_pages=0)
+
     def test_optimize_preserves_search_and_snippet(self, db):
         """Optimize is layout-only: MATCH results + snippets are unchanged."""
         db.create_session(session_id="s1", source="cli")
@@ -4193,35 +4243,37 @@ class TestOptimizeFts:
         # Search still works after repeated optimization.
         assert len(db.search_messages("repeat")) == 1
 
-    def test_write_path_optimizes_fts_on_cadence(self, db, monkeypatch):
-        """Writes periodically merge FTS segments so they never accumulate
-        into the tens-of-thousands that lengthen the write-lock hold and
-        starve competing writers ("database is locked")."""
-        db._OPTIMIZE_EVERY_N_WRITES = 5
+    def test_write_path_uses_bounded_fts_merge_on_cadence(self, db, monkeypatch):
+        """The live write path must never trigger an unbounded full optimize."""
+        db._FTS_MERGE_EVERY_N_WRITES = 5
         calls = {"n": 0}
-        real_optimize = db.optimize_fts
 
-        def _counting_optimize():
+        def _counting_merge(*, max_pages):
+            assert max_pages == db._FTS_MERGE_MAX_PAGES
             calls["n"] += 1
-            return real_optimize()
+            return 2
 
-        monkeypatch.setattr(db, "optimize_fts", _counting_optimize)
+        monkeypatch.setattr(db, "merge_fts", _counting_merge, raising=False)
+        monkeypatch.setattr(
+            db,
+            "optimize_fts",
+            lambda: pytest.fail("full FTS optimize ran on the live write path"),
+        )
         # create_session is write #1; appends are #2.. -> #5 and #10 trigger.
         db.create_session(session_id="s1", source="cli")
         for i in range(9):
             db.append_message(session_id="s1", role="user", content=f"needle {i}")
         assert calls["n"] == 2
-        # The auto-merge is layout-only: search is unaffected.
         assert len(db.search_messages("needle")) == 9
 
-    def test_write_path_optimize_failure_never_breaks_write(self, db, monkeypatch):
-        """A failing periodic optimize must not fail the surrounding write."""
-        db._OPTIMIZE_EVERY_N_WRITES = 2
+    def test_write_path_bounded_merge_failure_never_breaks_write(self, db, monkeypatch):
+        """A failing periodic merge must not fail the surrounding write."""
+        db._FTS_MERGE_EVERY_N_WRITES = 2
 
-        def _boom():
-            raise sqlite3.OperationalError("simulated optimize failure")
+        def _boom(*, max_pages):
+            raise sqlite3.OperationalError("simulated merge failure")
 
-        monkeypatch.setattr(db, "optimize_fts", _boom)
+        monkeypatch.setattr(db, "merge_fts", _boom, raising=False)
         db.create_session(session_id="s1", source="cli")  # write #1
         # write #2 trips the cadence; the swallowed failure must not propagate.
         db.append_message(session_id="s1", role="user", content="still persists")
