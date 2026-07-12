@@ -86,6 +86,26 @@ class TestShouldResetReason:
         source = _make_source()
         assert store._should_reset(entry, source) == "daily"
 
+    def test_homeassistant_daily_reset_uses_session_age_not_last_event(self, tmp_path):
+        """Continuous machine events must not keep one HA session alive forever."""
+        now = datetime.now()
+        store = _make_store(
+            SessionResetPolicy(mode="daily", at_hour=now.hour),
+            tmp_path,
+        )
+        entry = SessionEntry(
+            session_key="agent:main:homeassistant:channel:ha_events:homeassistant",
+            session_id="s1",
+            created_at=now - timedelta(days=2),
+            updated_at=now,
+            platform=Platform.HOMEASSISTANT,
+            chat_type="channel",
+        )
+        source = _make_source(platform=Platform.HOMEASSISTANT)
+
+        assert store._should_reset(entry, source) == "daily"
+        assert store._is_session_expired(entry) is True
+
     def test_returns_none_when_mode_is_none(self, tmp_path):
         store = _make_store(
             SessionResetPolicy(mode="none"),

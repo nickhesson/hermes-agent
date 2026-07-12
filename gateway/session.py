@@ -1473,6 +1473,24 @@ class SessionStore:
                         entry.session_id, exc,
                     )
     
+    @staticmethod
+    def _daily_reset_reference(
+        entry: SessionEntry,
+        platform: Optional[Platform],
+    ) -> datetime:
+        """Return the timestamp that governs a daily reset boundary.
+
+        Human conversations may remain intact while they are actively being
+        used, so their daily policy continues to key off ``updated_at``.
+        Machine event streams (Home Assistant and generic webhooks) can be
+        continuously active for days; keying those off the last event prevents
+        the daily boundary from ever firing and grows one transcript without
+        bound.  Their daily policy therefore keys off session creation time.
+        """
+        if platform in {Platform.HOMEASSISTANT, Platform.WEBHOOK}:
+            return entry.created_at
+        return entry.updated_at
+
     def _is_session_expired(self, entry: SessionEntry) -> bool:
         """Check if a session has expired based on its reset policy.
         
@@ -1510,7 +1528,7 @@ class SessionStore:
             )
             if now.hour < policy.at_hour:
                 today_reset -= timedelta(days=1)
-            if entry.updated_at < today_reset:
+            if self._daily_reset_reference(entry, entry.platform) < today_reset:
                 return True
 
         return False
@@ -1615,7 +1633,7 @@ class SessionStore:
             if now.hour < policy.at_hour:
                 today_reset -= timedelta(days=1)
             
-            if entry.updated_at < today_reset:
+            if self._daily_reset_reference(entry, source.platform) < today_reset:
                 return "daily"
         
         return None
