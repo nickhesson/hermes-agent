@@ -297,6 +297,83 @@ class TestHTTP413Compression:
         assert "Screenshot of the dashboard" in str(retried_tool["content"])
         assert not getattr(agent, "_no_list_tool_content_models", set())
 
+    def test_413_strips_vision_even_when_compression_reduces_message_count(self, agent):
+        """413 recovery must strip images even after a successful message drop.
+
+        Production failure mode (xai-oauth/grok-4.5): compression reduced
+        449→326→318→317→314 messages and still 413'd because multi-MB
+        native vision_analyze payloads stayed in the protected tail. The
+        old path only stripped images when compression made *no* progress.
+        """
+        err_413 = _make_413_error()
+        ok_resp = _mock_response(content="Recovered after drop+strip", finish_reason="stop")
+        request_payloads = []
+
+        def _side_effect(**kwargs):
+            request_payloads.append(kwargs)
+            if len(request_payloads) == 1:
+                raise err_413
+            return ok_resp
+
+        agent.client.chat.completions.create.side_effect = _side_effect
+
+        image_part = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64," + ("b" * 4000)},
+        }
+        prefill = [
+            {"role": "user", "content": "old turn"},
+            {"role": "assistant", "content": "old reply"},
+            {"role": "user", "content": "inspect screenshot"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_vision2",
+                        "type": "function",
+                        "function": {"name": "vision_analyze", "arguments": "{}"},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_vision2",
+                "name": "vision_analyze",
+                "content": [
+                    {"type": "text", "text": "Native vision envelope"},
+                    image_part,
+                ],
+            },
+        ]
+
+        def _compress_drop_head(msgs, *_a, **_k):
+            # Drop an old turn but keep the vision tool result (message-count
+            # progress without payload-byte progress).
+            return (msgs[2:], "compressed prompt")
+
+        with (
+            patch.object(agent, "_compress_context", side_effect=_compress_drop_head) as mock_compress,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("continue", conversation_history=prefill)
+
+        mock_compress.assert_called_once()
+        assert mock_compress.call_args.kwargs.get("force") is True
+        assert result["completed"] is True
+        assert result["final_response"] == "Recovered after drop+strip"
+        assert len(request_payloads) == 2
+        retried_tools = [
+            m for m in request_payloads[1]["messages"] if m.get("role") == "tool"
+        ]
+        assert retried_tools, "expected tool message on retry"
+        for tool_msg in retried_tools:
+            assert "data:image" not in str(tool_msg["content"])
+            assert "Native vision envelope" in str(tool_msg["content"])
+        assert not getattr(agent, "_no_list_tool_content_models", set())
+
     def test_413_clears_conversation_history_on_persist(self, agent):
         """After 413-triggered compression, _persist_session must receive None history.
 

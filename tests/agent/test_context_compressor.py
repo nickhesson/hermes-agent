@@ -2333,16 +2333,16 @@ class TestSummaryTargetRatio:
             c = ContextCompressor(model="test", quiet_mode=True, summary_target_ratio=0.95)
         assert c.summary_target_ratio == 0.80
 
-    def test_default_threshold_floored_at_75_percent_below_512k(self):
-        """Sub-512K models get the 75% small-context threshold floor."""
+    def test_default_threshold_floored_at_75_percent_below_300k(self):
+        """Sub-300K models get the 75% small-context threshold floor."""
         with patch("agent.context_compressor.get_model_context_length", return_value=100_000):
             c = ContextCompressor(model="test", quiet_mode=True)
         assert c.threshold_percent == 0.75
         # 75% of 100K = 75K, above the 64K minimum floor
         assert c.threshold_tokens == 75_000
 
-    def test_configured_threshold_used_at_512k_and_above(self):
-        """At 512K+ the configured (default 50%) percentage is used directly."""
+    def test_configured_threshold_used_at_300k_and_above(self):
+        """At 300K+ the configured (default 50%) percentage is used directly."""
         with patch("agent.context_compressor.get_model_context_length", return_value=512_000):
             c = ContextCompressor(model="test", quiet_mode=True)
         assert c.threshold_percent == 0.50

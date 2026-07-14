@@ -3368,9 +3368,12 @@ def run_conversation(
 
                     original_len = len(messages)
                     original_tokens = estimate_messages_tokens_rough(messages)
+                    # force=True so a prior ineffective/failed auto-compress
+                    # cooldown cannot no-op the 413 recovery path.
                     messages, active_system_prompt = agent._compress_context(
                         messages, system_message, approx_tokens=approx_tokens,
                         task_id=effective_task_id,
+                        force=True,
                     )
                     conversation_history = conversation_history_after_compression(
                         agent, messages
@@ -3383,43 +3386,105 @@ def run_conversation(
                     new_tokens = estimate_messages_tokens_rough(messages)
                     approx_tokens = new_tokens  # update for downstream logging
 
-                    if len(messages) < original_len or (new_tokens > 0 and new_tokens < original_tokens * 0.95):
-                        if len(messages) < original_len:
-                            agent._buffer_status(f"🗜️ Compressed {original_len} → {len(messages)} messages, retrying...")
-                        else:
-                            agent._buffer_status(f"🗜️ Compressed ~{original_tokens:,} → ~{new_tokens:,} tokens, retrying...")
-                        time.sleep(2)  # Brief pause between compression retries
-                        _retry.restart_with_compressed_messages = True
-                        break
-                    else:
+                    # ALWAYS strip retained multimodal vision payloads on 413,
+                    # even when compression reduced message count.  Native
+                    # vision_analyze / computer_use tool results can leave
+                    # multi-MB base64 image parts in the protected tail; xAI
+                    # then keeps returning HTTP 413 "length limit exceeded"
+                    # while Hermes only shaves a few messages per attempt
+                    # (observed: 318→317→314 with ~131k rough tokens still
+                    # failing).  Previously image strip ran only when
+                    # compression made no progress, so those loops exhausted
+                    # max attempts without ever evicting the images.
+                    stripped_images = False
+                    try:
+                        stripped_images = bool(
+                            agent._try_strip_image_parts_from_tool_messages(
+                                messages,
+                                remember_model=False,
+                            )
+                        )
+                    except Exception:
+                        logger.debug(
+                            "413 recovery: strip images from messages failed",
+                            exc_info=True,
+                        )
+                    # Also clear any residual image parts on the last outbound
+                    # api_messages copy in case restart doesn't rebuild it.
+                    try:
                         if agent._try_strip_image_parts_from_tool_messages(
                             api_messages,
                             remember_model=False,
                         ):
-                            agent._buffer_status(
-                                "📐 Compression could not reduce the request further — "
-                                "removed retained vision payloads and retrying..."
-                            )
-                            continue
+                            stripped_images = True
+                    except Exception:
+                        logger.debug(
+                            "413 recovery: strip images from api_messages failed",
+                            exc_info=True,
+                        )
+                    if stripped_images:
+                        agent._buffer_status(
+                            "📐 Removed retained vision payloads after 413 recovery..."
+                        )
+                        conversation_history = conversation_history_after_compression(
+                            agent, messages
+                        )
+                        new_tokens = estimate_messages_tokens_rough(messages)
+                        approx_tokens = new_tokens
 
-                        # Terminal — surface buffered context so the user
-                        # sees what compression attempts were made.
-                        agent._flush_status_buffer()
-                        agent._vprint(f"{agent.log_prefix}❌ Payload too large and cannot compress further.", force=True)
-                        agent._vprint(f"{agent.log_prefix}   💡 Try /new to start a fresh conversation, or /compress to retry compression.", force=True)
-                        logger.error(f"{agent.log_prefix}413 payload too large. Cannot compress further.")
-                        agent._persist_session(messages, conversation_history)
-                        _final_response = "Request payload too large (413). Cannot compress further."
-                        return {
-                            "final_response": _final_response,
-                            "messages": messages,
-                            "completed": False,
-                            "api_calls": api_call_count,
-                            "error": _final_response,
-                            "partial": True,
-                            "failed": True,
-                            "compression_exhausted": True,
-                        }
+                    # Shrink oversized remaining image parts (user/assistant
+                    # multimodal content) before deciding progress.
+                    shrunk_images = False
+                    try:
+                        shrunk_images = bool(
+                            agent._try_shrink_image_parts_in_messages(messages)
+                        )
+                    except Exception:
+                        logger.debug(
+                            "413 recovery: shrink image parts failed",
+                            exc_info=True,
+                        )
+                    if shrunk_images:
+                        new_tokens = estimate_messages_tokens_rough(messages)
+                        approx_tokens = new_tokens
+
+                    reduced_msgs = len(messages) < original_len
+                    reduced_tokens = (
+                        new_tokens > 0
+                        and original_tokens > 0
+                        and new_tokens < original_tokens * 0.95
+                    )
+                    if reduced_msgs or reduced_tokens or stripped_images or shrunk_images:
+                        if reduced_msgs:
+                            agent._buffer_status(
+                                f"🗜️ Compressed {original_len} → {len(messages)} messages, retrying..."
+                            )
+                        elif reduced_tokens:
+                            agent._buffer_status(
+                                f"🗜️ Compressed ~{original_tokens:,} → ~{new_tokens:,} tokens, retrying..."
+                            )
+                        time.sleep(2)  # Brief pause between compression retries
+                        _retry.restart_with_compressed_messages = True
+                        break
+
+                    # Terminal — surface buffered context so the user
+                    # sees what compression attempts were made.
+                    agent._flush_status_buffer()
+                    agent._vprint(f"{agent.log_prefix}❌ Payload too large and cannot compress further.", force=True)
+                    agent._vprint(f"{agent.log_prefix}   💡 Try /new to start a fresh conversation, or /compress to retry compression.", force=True)
+                    logger.error(f"{agent.log_prefix}413 payload too large. Cannot compress further.")
+                    agent._persist_session(messages, conversation_history)
+                    _final_response = "Request payload too large (413). Cannot compress further."
+                    return {
+                        "final_response": _final_response,
+                        "messages": messages,
+                        "completed": False,
+                        "api_calls": api_call_count,
+                        "error": _final_response,
+                        "partial": True,
+                        "failed": True,
+                        "compression_exhausted": True,
+                    }
 
                 # Check for context-length errors BEFORE generic 4xx handler.
                 # The classifier detects context overflow from: explicit error

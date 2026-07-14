@@ -8,8 +8,10 @@ Covers the July 2026 compression tuning pass:
    summarizer model must never be stored in the summary.
 2. Head/tail protection budgets stay proportionate (tail = 20% of threshold).
 3. Summary token budget is bounded to the 1K-10K envelope.
-4. Models with context windows below 512K get their compression threshold
+4. Models with context windows below ~300K get their compression threshold
    floored at 75% (raise-only — a higher configured value always wins).
+   Mid/large windows (e.g. grok-4.5 500K) keep the configured percent so
+   early preflight can still fire before provider payload 413s.
 """
 
 from unittest.mock import patch
@@ -26,17 +28,25 @@ def _make(ctx: int, pct: float = 0.50) -> ContextCompressor:
 
 
 class TestSmallContextThresholdFloor:
-    def test_sub_512k_floors_to_75_percent(self):
-        for ctx in (128_000, 200_000, 262_144, 511_999):
+    def test_sub_300k_floors_to_75_percent(self):
+        for ctx in (128_000, 200_000, 262_144, 299_999):
             comp = _make(ctx, pct=0.50)
             assert comp.threshold_percent == 0.75, ctx
             assert comp.threshold_tokens == int(ctx * 0.75), ctx
 
-    def test_512k_and_above_keep_configured_percent(self):
-        for ctx in (512_000, 1_000_000):
+    def test_300k_and_above_keep_configured_percent(self):
+        for ctx in (300_000, 500_000, 512_000, 1_000_000):
             comp = _make(ctx, pct=0.50)
             assert comp.threshold_percent == 0.50, ctx
             assert comp.threshold_tokens == int(ctx * 0.50), ctx
+
+    def test_grok_class_500k_honors_aggressive_user_threshold(self):
+        # Nick-Core sets compression.threshold: 0.35 for xai-oauth/grok-4.5.
+        # The old 512K floor raised that to 75% and delayed preflight past
+        # xAI payload limits on vision-heavy sessions.
+        comp = _make(500_000, pct=0.35)
+        assert comp.threshold_percent == 0.35
+        assert comp.threshold_tokens == int(500_000 * 0.35)
 
     def test_raise_only_higher_config_wins(self):
         # Explicit 85% (user config or Codex gpt-5.5 autoraise) is not lowered.

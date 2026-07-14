@@ -236,7 +236,13 @@ _MAX_TAIL_MESSAGE_FLOOR = 8
 # floor (system prompt + tool schemas + protected tail + rolling summary)
 # eats most of the reclaimed headroom, so compaction re-fires every 1-2
 # turns and the session spends most of its wall-clock summarizing.
-_SMALL_CTX_WINDOW_LIMIT = 512_000
+#
+# Cap is ~300K (not 512K): mid/large agent models such as grok-4.5 (500K)
+# and gpt-class ~272-400K windows still need user-configured early
+# compaction for tool/vision-heavy sessions.  Flooring those to 75% delayed
+# preflight until ~375K and let xAI 413 "length limit exceeded" fire first
+# on native vision_analyze / computer_use payload growth.
+_SMALL_CTX_WINDOW_LIMIT = 300_000
 _SMALL_CTX_THRESHOLD_PERCENT = 0.75
 
 
@@ -975,12 +981,13 @@ class ContextCompressor(ContextEngine):
     ) -> float:
         """Apply the small-context threshold floor (raise-only).
 
-        Models under ``_SMALL_CTX_WINDOW_LIMIT`` (512K) trigger at no less
+        Models under ``_SMALL_CTX_WINDOW_LIMIT`` (~300K) trigger at no less
         than ``_SMALL_CTX_THRESHOLD_PERCENT`` (75%) of the window.  An
         explicitly higher threshold (user config or per-model autoraise,
         e.g. Codex gpt-5.5's 85%) always wins; only lower values are raised.
-        Large-context models keep the configured value — at 512K+ the default
-        50% trigger already leaves ample post-compaction headroom.
+        Mid/large-context models keep the configured value — at 300K+ the
+        default 50% (or a lower user setting) already leaves usable headroom
+        without delaying preflight past provider payload limits.
         """
         if context_length and context_length < _SMALL_CTX_WINDOW_LIMIT:
             return max(threshold_percent, _SMALL_CTX_THRESHOLD_PERCENT)
@@ -1073,7 +1080,7 @@ class ContextCompressor(ContextEngine):
             config_context_length=config_context_length,
             provider=provider,
         )
-        # Small-context threshold floor: models under 512K trigger at >=75%
+        # Small-context threshold floor: models under ~300K trigger at >=75%
         # so compaction doesn't fire with half the window still free (the
         # incompressible floor makes 50%-triggered compaction thrash on
         # 128K-262K models). Raise-only; must run AFTER context_length is
