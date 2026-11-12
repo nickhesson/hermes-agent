@@ -79,6 +79,32 @@ class TestReadChain:
             {"provider": "openrouter", "model": "anthropic/claude-sonnet-4.6"},
         ]
 
+    def test_base_url_normalizes_before_deduping(self):
+        from hermes_cli.fallback_cmd import _read_chain
+
+        cfg = {
+            "fallback_providers": [
+                {
+                    "provider": "xai-oauth",
+                    "model": "grok-4.5",
+                    "base_url": "https://api.x.ai/v1/",
+                }
+            ],
+            "fallback_model": {
+                "provider": "XAI-OAUTH",
+                "model": "grok-4.5",
+                "base_url": "https://api.x.ai/v1",
+            },
+        }
+
+        assert _read_chain(cfg) == [
+            {
+                "provider": "xai-oauth",
+                "model": "grok-4.5",
+                "base_url": "https://api.x.ai/v1",
+            }
+        ]
+
     def test_migrates_legacy_single_dict(self):
         from hermes_cli.fallback_cmd import _read_chain
         cfg = {"fallback_model": {"provider": "openrouter", "model": "gpt-5.4"}}

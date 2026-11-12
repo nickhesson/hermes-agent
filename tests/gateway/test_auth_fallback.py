@@ -71,6 +71,51 @@ class TestResolveRuntimeAgentKwargsAuthFallback:
             with pytest.raises(RuntimeError):
                 _resolve_runtime_agent_kwargs()
 
+    def test_auth_error_tries_xai_oauth_fallback_provider(self, tmp_path, monkeypatch):
+        """Primary auth failure should route into xai-oauth fallback_providers."""
+        from hermes_cli.auth import AuthError
+
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(
+            "model:\n  provider: openai-codex\n"
+            "fallback_providers:\n"
+            "  - provider: xai-oauth\n"
+            "    model: grok-4.5\n"
+        )
+
+        monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
+
+        calls = []
+
+        def _mock_resolve(**kwargs):
+            requested = kwargs.get("requested")
+            calls.append(requested)
+            if requested in {None, "", "openai-codex"}:
+                raise AuthError("Codex token refresh failed with status 401")
+            assert requested == "xai-oauth"
+            return {
+                "api_key": "oauth-bearer-token",
+                "base_url": "https://api.x.ai/v1",
+                "provider": "xai-oauth",
+                "api_mode": "codex_responses",
+                "command": None,
+                "args": None,
+                "credential_pool": None,
+            }
+
+        with patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            side_effect=_mock_resolve,
+        ):
+            from gateway.run import _resolve_runtime_agent_kwargs
+
+            result = _resolve_runtime_agent_kwargs()
+
+        assert calls == [None, "xai-oauth"]
+        assert result["provider"] == "xai-oauth"
+        assert result["api_key"] == "oauth-bearer-token"
+        assert result["model"] == "grok-4.5"
+
     def test_legacy_fallback_is_appended_after_fallback_providers(self, tmp_path, monkeypatch):
         """When both keys exist, the legacy entry still participates in resolution."""
         config_path = tmp_path / "config.yaml"

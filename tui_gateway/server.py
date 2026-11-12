@@ -3049,6 +3049,34 @@ def _sync_agent_model_with_config(sid: str, session: dict) -> None:
         )
 
 
+def _sync_agent_fallback_with_config(sid: str, session: dict) -> None:
+    """Refresh the live agent's fallback chain from config.yaml at turn start.
+
+    Mirrors the gateway's mid-uptime fallback refresh so TUI sessions pick up
+    fallback_providers edits without requiring a restart, while preserving an
+    actively-engaged fallback cooldown window.
+    """
+    agent = session.get("agent")
+    if agent is None:
+        return
+    new_chain = list(_load_fallback_model() or [])
+    rate_limited_until = getattr(agent, "_rate_limited_until", 0) or 0
+    if (
+        getattr(agent, "_fallback_activated", False)
+        and rate_limited_until > time.monotonic()
+    ):
+        return
+    old_chain = list(getattr(agent, "_fallback_chain", []) or [])
+    agent._fallback_chain = new_chain
+    agent._fallback_model = new_chain[0] if new_chain else None
+    if not getattr(agent, "_fallback_activated", False):
+        agent._fallback_index = 0
+    if new_chain != old_chain:
+        unavailable = getattr(agent, "_unavailable_fallback_keys", None)
+        if unavailable:
+            unavailable.clear()
+
+
 def _compress_session_history(
     session: dict,
     focus_topic: str | None = None,
@@ -8916,6 +8944,7 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
             # re-running is a harmless no-op.)
             _wire_callbacks(sid)
             _sync_agent_model_with_config(sid, session)
+            _sync_agent_fallback_with_config(sid, session)
             cwd = _session_cwd(session)
             _register_session_cwd(session)
             cols = session.get("cols", 80)

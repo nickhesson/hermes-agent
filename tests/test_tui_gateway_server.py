@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import subprocess
@@ -1761,6 +1762,81 @@ def test_background_agent_kwargs_preserves_empty_fallback_chain(monkeypatch):
     kwargs = server._background_agent_kwargs(agent, "task-id")
 
     assert kwargs["fallback_model"] == []
+
+
+def test_sync_agent_fallback_with_config_updates_live_agent(monkeypatch):
+    agent = types.SimpleNamespace(
+        _fallback_chain=[{"provider": "deepseek", "model": "old"}],
+        _fallback_model={"provider": "deepseek", "model": "old"},
+        _fallback_index=3,
+        _fallback_activated=False,
+        _rate_limited_until=0,
+        _unavailable_fallback_keys={("deepseek", "old", "")},
+    )
+    session = {"agent": agent}
+    new_chain = [{"provider": "xai-oauth", "model": "grok-4.5"}]
+    monkeypatch.setattr(server, "_load_fallback_model", lambda: new_chain)
+
+    server._sync_agent_fallback_with_config("sid", session)
+
+    assert agent._fallback_chain == new_chain
+    assert agent._fallback_model == new_chain[0]
+    assert agent._fallback_index == 0
+    assert agent._unavailable_fallback_keys == set()
+
+
+def test_sync_agent_fallback_with_config_skips_active_cooldown(monkeypatch):
+    live_chain = [{"provider": "deepseek", "model": "deepseek-v4-flash"}]
+    agent = types.SimpleNamespace(
+        _fallback_chain=live_chain,
+        _fallback_model=live_chain[0],
+        _fallback_index=1,
+        _fallback_activated=True,
+        _rate_limited_until=time.monotonic() + 30,
+        _unavailable_fallback_keys={("deepseek", "deepseek-v4-flash", "")},
+    )
+    session = {"agent": agent}
+    monkeypatch.setattr(
+        server,
+        "_load_fallback_model",
+        lambda: [{"provider": "openrouter", "model": "anthropic/claude-sonnet-4.6"}],
+    )
+
+    server._sync_agent_fallback_with_config("sid", session)
+
+    assert agent._fallback_chain == live_chain
+    assert agent._fallback_index == 1
+    assert agent._fallback_activated is True
+    assert agent._unavailable_fallback_keys == {("deepseek", "deepseek-v4-flash", "")}
+
+
+def test_sync_agent_fallback_with_config_refreshes_after_cooldown_expires(monkeypatch):
+    live_chain = [{"provider": "deepseek", "model": "deepseek-v4-flash"}]
+    agent = types.SimpleNamespace(
+        _fallback_chain=live_chain,
+        _fallback_model=live_chain[0],
+        _fallback_index=2,
+        _fallback_activated=True,
+        _rate_limited_until=time.monotonic() - 1,
+        _unavailable_fallback_keys={("deepseek", "deepseek-v4-flash", "")},
+    )
+    session = {"agent": agent}
+    new_chain = [{"provider": "openrouter", "model": "anthropic/claude-sonnet-4.6"}]
+    monkeypatch.setattr(server, "_load_fallback_model", lambda: new_chain)
+
+    server._sync_agent_fallback_with_config("sid", session)
+
+    assert agent._fallback_chain == new_chain
+    assert agent._fallback_model == new_chain[0]
+    assert agent._fallback_index == 2
+    assert agent._fallback_activated is True
+    assert agent._unavailable_fallback_keys == set()
+
+
+def test_start_agent_build_turn_path_syncs_model_and_fallback_refreshes(monkeypatch):
+    source = inspect.getsource(server._run_prompt_submit)
+    assert "_sync_agent_model_with_config(sid, session)" in source
+    assert "_sync_agent_fallback_with_config(sid, session)" in source
 
 
 def test_startup_runtime_resolves_short_alias_without_network(monkeypatch):
