@@ -446,6 +446,25 @@ def _is_bad_nick_action(value: object) -> bool:
     return False
 
 
+def _allowed_link_roots() -> tuple[Path, ...]:
+    """Allowed roots in both literal and symlink-resolved form.
+
+    Candidate paths are resolved before comparison, so a root that is itself a
+    symlink (e.g. ~/HermesProjects -> /Volumes/HERMES DATA/...) must be
+    compared by its target too, or every link under it reads as unavailable.
+    """
+    roots: list[Path] = []
+    for root in ALLOWED_EXECUTIVE_LINK_ROOTS:
+        roots.append(root)
+        try:
+            real = root.resolve(strict=False)
+        except (OSError, RuntimeError):
+            continue
+        if real != root:
+            roots.append(real)
+    return tuple(roots)
+
+
 def _link_status_for_path(value: object) -> str | None:
     text = str(value or "").strip()
     if not text:
@@ -459,7 +478,7 @@ def _link_status_for_path(value: object) -> str | None:
         return "legacy_unavailable"
     if not path.exists():
         return "legacy_unavailable"
-    for root in ALLOWED_EXECUTIVE_LINK_ROOTS:
+    for root in _allowed_link_roots():
         try:
             resolved.relative_to(root)
             return "available"

@@ -923,3 +923,27 @@ def test_acceptance_validator_fails_previous_bad_pattern_and_passes_corrected_pa
     assert_executive_inbox_contract(good_views)
     with pytest.raises(ValueError):
         assert_executive_inbox_contract(bad_views)
+
+
+def test_links_under_symlinked_allowed_root_render_as_available(tmp_path, monkeypatch):
+    from hermes_cli.autonomy import inbox as inbox_module
+
+    real_root = tmp_path / "volume" / "HermesProjects"
+    workspace = real_root / "repos" / "demo"
+    workspace.mkdir(parents=True)
+    link_root = tmp_path / "home" / "HermesProjects"
+    link_root.parent.mkdir(parents=True)
+    link_root.symlink_to(real_root)
+    monkeypatch.setattr(inbox_module, "ALLOWED_EXECUTIVE_LINK_ROOTS", (link_root,))
+
+    item = _contract_card(
+        "Ready to Review",
+        1,
+        title="Local review under symlinked root",
+        linked_task_id="t_symlink_link",
+    )
+    item.linked_workspace_path = str(link_root / "repos" / "demo")
+
+    markdown = render_nick_inbox_markdown([item])
+
+    assert f"workspace={item.linked_workspace_path}" in markdown
