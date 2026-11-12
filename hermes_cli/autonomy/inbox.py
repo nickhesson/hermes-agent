@@ -147,7 +147,10 @@ RAW_MACHINE_STATUS_RE = re.compile(
 )
 RAW_PROCESS_ID_RE = re.compile(r"\b(?:pid|process)\s*(?:[:#=]\s*)?\d+\b", re.I)
 BANNED_TOP_CARD_TEXT_RE = re.compile(
-    r"\b(?:not recorded|review blocker|machine health detail retained|appendix/raw json|selected by algorithm|selected by priority tier|tie[- ]breaker)\b"
+    # Standalone "review blocker" only — not "code-review blocker" /
+    # "premium-preview blocker" compound copy in packets.
+    r"(?<![\w-])review blocker\b"
+    r"|\b(?:not recorded|machine health detail retained|appendix/raw json|selected by algorithm|selected by priority tier|tie[- ]breaker)\b"
     r"|\broi\s*(?:[:#=]?\s*)?\d+(?:\.\d+)?"
     r"|\bscore\s*(?:[:#=]?\s*)?\d+(?:\.\d+)?",
     re.I,

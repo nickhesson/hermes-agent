@@ -352,6 +352,20 @@ def test_acceptance_review_blocker_gate_allows_preview_blocker(tmp_path):
     assert report["checks"]["no_review_blocker"] is True
 
 
+def test_acceptance_review_blocker_gate_allows_code_review_blocker(tmp_path):
+    # Regression (2026-08-10 freeze): packet hard-gate copy
+    # "code-review blocker" was tripping \breview blocker\b because '-' is a
+    # non-word char, which stalled daily autonomy snapshot promotion for ~32d.
+    out = tmp_path / "out"
+    _write_generated(
+        out,
+        "Do not mark the existing code-review blocker `t_053c137a` done "
+        "unless human/code-review criteria are actually satisfied.",
+    )
+    report = autonomy_cli._acceptance_report(_min_payload(), output_dir=out, permission_ok=True)
+    assert report["checks"]["no_review_blocker"] is True
+
+
 def test_acceptance_review_blocker_gate_catches_placeholder(tmp_path):
     out = tmp_path / "out"
     _write_generated(out, "suggested_action: review blocker")
