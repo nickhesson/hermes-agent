@@ -48,4 +48,5 @@ jobs:
       - uses: ./.github/actions/retry
         with:
           command: npm ci
+      - run: node --test apps/desktop/scripts/source-build.test.mjs
       - run: npm run --prefix apps/desktop build

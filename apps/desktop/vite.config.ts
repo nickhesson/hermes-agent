@@ -56,6 +56,9 @@ export default defineConfig({
     }
   },
   resolve: {
+    // Older builds emitted JS beside TS sources. Prefer the maintained source
+    // on rebuilds without deleting files from an existing user's checkout.
+    extensions: ['.mjs', '.ts', '.tsx', '.js', '.jsx', '.json'],
     alias: {
       '@': path.resolve(__dirname, './src'),
       '@hermes/shared': path.resolve(__dirname, '../shared/src'),
