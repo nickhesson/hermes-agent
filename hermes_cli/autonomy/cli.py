@@ -412,12 +412,93 @@ def add_parser(subparsers: argparse._SubParsersAction, *, cmd_autonomy: Callable
         help="Do not expose dashboard routes (default and only supported behavior)",
     )
     snapshot.add_argument("--limit", type=int, default=250, help="Maximum kanban tasks to read")
+
+    runner = autonomy_sub.add_parser(
+        "runner",
+        help="Read-only autonomy runner (candidate listing and dry-run selection)",
+        description=(
+            "Plan the next autonomy step from the latest accepted snapshot. "
+            "Read-only: no Kanban, sidecar, cron, runtime, or model-call side effects."
+        ),
+    )
+    runner_sub = runner.add_subparsers(dest="runner_command")
+    candidates = runner_sub.add_parser(
+        "candidates",
+        help="List eligible candidates from the latest snapshot",
+    )
+    candidates.add_argument("--profile", required=True, help="Profile name, e.g. nick-core-native")
+    candidates.add_argument("--output-dir", help="Optional directory for private JSON/Markdown copies")
+    candidates.add_argument("--source", default="latest-snapshot", choices=["latest-snapshot"])
+    candidates.add_argument("--limit", type=int, default=10, help="Maximum candidate summaries")
+
+    dry_run = runner_sub.add_parser(
+        "dry-run",
+        help="Select exactly one candidate and write a dry-run receipt",
+    )
+    dry_run.add_argument("--profile", required=True, help="Profile name, e.g. nick-core-native")
+    dry_run.add_argument("--output-dir", help="Receipt output directory")
+    dry_run.add_argument("--card-id", help="Select this task only if it is currently eligible")
+    dry_run.add_argument("--source", default="latest-snapshot", choices=["latest-snapshot"])
+    dry_run.add_argument(
+        "--no-model-calls",
+        action="store_true",
+        default=True,
+        help="Perform no model calls (default and only supported behavior)",
+    )
+    dry_run.add_argument(
+        "--max-candidates",
+        type=int,
+        default=1,
+        choices=[1],
+        help="Selected candidate count (1 is the only supported value)",
+    )
     parser.set_defaults(func=_dispatch)
 
 
+def _cmd_runner(args: argparse.Namespace) -> int:
+    from hermes_cli.autonomy.runner import list_candidates, run_dry_run
+
+    command = getattr(args, "runner_command", None)
+    profile_name = str(args.profile) if getattr(args, "profile", None) else ""
+    if command not in {"candidates", "dry-run"} or not profile_name:
+        raise SystemExit(
+            "usage: hermes autonomy runner {candidates,dry-run} --profile <profile-name>"
+        )
+    profile_path = _resolve_profile_path(profile_name)
+
+    if command == "candidates":
+        payload = list_candidates(
+            profile_name=profile_name,
+            profile_path=profile_path,
+            source=args.source,
+            limit=args.limit,
+        )
+        if args.output_dir:
+            from hermes_cli.autonomy.runner_receipts import write_candidate_list
+
+            write_candidate_list(payload, _resolve_path(args.output_dir))
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0 if payload.get("ok") else 1
+
+    receipt = run_dry_run(
+        profile_name=profile_name,
+        profile_path=profile_path,
+        output_dir=_resolve_path(args.output_dir) if args.output_dir else None,
+        card_id=args.card_id,
+        source=args.source,
+        no_model_calls=bool(args.no_model_calls),
+        max_candidates=args.max_candidates,
+    )
+    print(json.dumps(receipt, indent=2, sort_keys=True))
+    return 1 if receipt.get("receipt_type") == "BLOCKED" else 0
+
+
 def cmd_autonomy(args: argparse.Namespace) -> int:
-    if getattr(args, "autonomy_command", None) != "snapshot":
-        raise SystemExit("usage: hermes autonomy snapshot --profile <profile-name>")
+    command = getattr(args, "autonomy_command", None)
+    if command == "runner":
+        return _cmd_runner(args)
+    if command != "snapshot":
+        raise SystemExit("usage: hermes autonomy {snapshot,runner} --profile <profile-name>")
 
     from hermes_cli.autonomy.snapshot import run_snapshot
 
