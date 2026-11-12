@@ -1846,10 +1846,16 @@ class APIServerAdapter(BasePlatformAdapter):
         concrete tool names it expands to. This is the deterministic
         equivalent of what a client would otherwise have to recover by
         asking the model what tools it can call.
+
+        include_availability=false omits provider availability probes for
+        attestation callers. Enabled toolsets and resolved tools are unchanged;
+        configured is null when availability has not been checked.
         """
         auth_err = self._check_auth(request)
         if auth_err:
             return auth_err
+
+        include_availability = request.query.get("include_availability", "true").lower() != "false"
 
         try:
             from hermes_cli.config import load_config
@@ -1878,7 +1884,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     "label": label,
                     "description": desc,
                     "enabled": is_enabled,
-                    "configured": _toolset_has_keys(name, config),
+                    "configured": _toolset_has_keys(name, config) if include_availability else None,
                     "tools": tools,
                 })
         except Exception:
@@ -4239,14 +4245,16 @@ class APIServerAdapter(BasePlatformAdapter):
 
         The cap bounds total in-flight agent activity across every
         agent-serving endpoint: the non-streaming chat/responses paths
-        (tracked by ``_inflight_agent_runs``) plus the ``/v1/runs`` streaming
-        path (tracked by ``_run_streams``). A configured value of 0 disables
-        the cap entirely.
+        (tracked by ``_inflight_agent_runs``) plus active ``/v1/runs`` tasks
+        (tracked by ``_active_run_tasks``). Completed runs may retain their
+        event queue briefly for a late SSE subscriber, but they no longer
+        consume agent capacity. A configured value of 0 disables the cap
+        entirely.
         """
         limit = self._max_concurrent_runs
         if limit <= 0:
             return None
-        inflight = self._inflight_agent_runs + len(self._run_streams)
+        inflight = self._inflight_agent_runs + len(self._active_run_tasks)
         if inflight >= limit:
             return web.json_response(
                 _openai_error(

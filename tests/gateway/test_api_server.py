@@ -607,15 +607,21 @@ class TestConcurrencyCap:
         assert resp.status == 429
         assert resp.headers.get("Retry-After")
 
-    def test_cap_counts_both_buckets(self):
-        # /v1/runs (tracked by _run_streams) + chat/responses (inflight)
+    def test_cap_counts_active_runs_and_chat_responses(self):
+        # Active /v1/runs tasks + chat/responses (inflight).
         adapter = _make_adapter()
         adapter._max_concurrent_runs = 4
         adapter._inflight_agent_runs = 2
-        adapter._run_streams = {"r1": object(), "r2": object()}
+        adapter._active_run_tasks = {"r1": object(), "r2": object()}
         resp = adapter._concurrency_limited_response()
         assert resp is not None
         assert resp.status == 429
+
+    def test_completed_event_streams_do_not_consume_capacity(self):
+        adapter = _make_adapter()
+        adapter._max_concurrent_runs = 1
+        adapter._run_streams = {"completed": object()}
+        assert adapter._concurrency_limited_response() is None
 
     def test_zero_disables_cap(self):
         adapter = _make_adapter()
@@ -1002,6 +1008,38 @@ class TestSkillsEndpoint:
 
 
 class TestToolsetsEndpoint:
+    @pytest.mark.asyncio
+    async def test_attestation_skips_provider_probes_with_real_resolution(self, adapter):
+        """Attestation needs enabled tool names, not live provider availability."""
+        from hermes_cli.config import load_config
+        from hermes_cli.tools_config import _get_platform_tools
+        from toolsets import resolve_toolset
+
+        config = load_config()
+        enabled = _get_platform_tools(config, "api_server", include_default_mcp_servers=False)
+        with patch("hermes_cli.tools_config._toolset_has_keys",
+                   side_effect=RuntimeError("provider probe must not run")) as probe:
+            app = _create_app(adapter)
+            async with TestClient(TestServer(app)) as cli:
+                resp = await cli.get("/v1/toolsets?include_availability=false")
+                assert resp.status == 200
+                data = await resp.json()
+        probe.assert_not_called()
+        assert data["data"]
+        for row in data["data"]:
+            assert row["enabled"] == (row["name"] in enabled)
+            assert row["tools"] == sorted(set(resolve_toolset(row["name"])))
+            assert row["configured"] is None
+
+    @pytest.mark.asyncio
+    async def test_attestation_still_requires_auth(self, auth_adapter):
+        with patch("hermes_cli.tools_config._toolset_has_keys") as probe:
+            app = _create_app(auth_adapter)
+            async with TestClient(TestServer(app)) as cli:
+                resp = await cli.get("/v1/toolsets?include_availability=false")
+                assert resp.status == 401
+        probe.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_toolsets_returns_resolved_tools(self, adapter):
         fake_toolsets = [
