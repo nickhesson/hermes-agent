@@ -194,16 +194,16 @@ providers:
 
 
 def test_openai_codex_stale_floor_covers_gateway_tool_payload():
-    """Gateway/Telegram tool payloads (~20k tokens) need the 600s Codex floor."""
+    """Gateway/Telegram tool payloads (~20k tokens) need the 300s Codex floor."""
     from agent.chat_completion_helpers import openai_codex_stale_timeout_floor
 
-    assert openai_codex_stale_timeout_floor(22_095) == 600.0
-    assert openai_codex_stale_timeout_floor(10_001) == 600.0
+    assert openai_codex_stale_timeout_floor(22_095) == 300.0
+    assert openai_codex_stale_timeout_floor(10_001) == 300.0
     assert openai_codex_stale_timeout_floor(10_000) == 0.0
 
 
 def test_openai_codex_stale_floor_tiers():
     from agent.chat_completion_helpers import openai_codex_stale_timeout_floor
 
-    assert openai_codex_stale_timeout_floor(55_000) == 900.0
-    assert openai_codex_stale_timeout_floor(120_000) == 1200.0
+    assert openai_codex_stale_timeout_floor(55_000) == 600.0
+    assert openai_codex_stale_timeout_floor(120_000) == 900.0

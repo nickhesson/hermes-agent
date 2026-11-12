@@ -136,14 +136,17 @@ def openai_codex_stale_timeout_floor(est_tokens: int) -> float:
     legitimately spend several minutes in backend admission/prefill at that
     size; the generic 90s non-stream stale default aborts healthy calls. The
     floor engages above 10k estimated tokens so those gateway-scale payloads
-    are covered; smaller requests keep the generic default.
+    are covered; smaller requests keep the generic default. The ceilings are
+    intentionally lower than the generic 15-minute stale timeout so a wedged
+    Codex turn can fall over to a different provider instead of parking the
+    session for ages with no progress.
     """
     if est_tokens > 100_000:
-        return 1200.0
-    if est_tokens > 50_000:
         return 900.0
-    if est_tokens > 10_000:
+    if est_tokens > 50_000:
         return 600.0
+    if est_tokens > 10_000:
+        return 300.0
     return 0.0
 
 
