@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "_comment": "Canonical-source registry for the Repo/WIP Triage Harness. One entry per repo Nick works on. canonical_path=null means 'known repo, no local checkout' (triage blocks with a clone proposal). Duplicates are detected by origin_match against search_roots, NOT by directory name (see KVS-SEO: dir name != remote name). Adding/changing an entry is a one-line ask to Nick, answered once, cached here.",
+  "search_roots": [
+    "~/HermesProjects/repos",
+    "~/HermesProjects/sandboxes",
+    "~/HermesProjects/worktrees",
+    "~/Developer",
+    "~/HermesCommandCenter/workspaces"
+  ],
+  "wt_root": "~/HermesProjects/worktrees",
+  "artifact_root": "~/HermesCommandCenter/workspaces/repo-triage",
+  "global_governing_docs": [
+    "~/CLAUDE.md",
+    "~/HermesProjects/CLAUDE.md"
+  ],
+  "repos": {
+    "hermes-agent": {
+      "canonical_path": "~/HermesProjects/repos/hermes-agent",
+      "origin_match": "NousResearch/hermes-agent",
+      "source_of_truth": "github",
+      "default_base": "origin/main",
+      "governing_docs": ["AGENTS.md", "CLAUDE.md", "README.md", ".claude/settings.json"],
+      "notes": "12+ historical checkouts/worktrees across HermesCommandCenter/workspaces, sandboxes, /tmp. Registry canonical wins; workspace worktrees are per-task and disposable."
+    },
+    "kvs-seo": {
+      "canonical_path": "~/HermesProjects/repos/KVS-SEO",
+      "origin_match": "nickhesson/kvs-commerce-brain",
+      "source_of_truth": "github",
+      "default_base": "origin/main",
+      "governing_docs": ["AGENTS.md", "CLAUDE.md", "README.md"],
+      "notes": "Directory name (KVS-SEO) differs from remote name (kvs-commerce-brain) — identity is the remote, not the folder. Touches KVS: any output feeding production KVS systems is ASK_NICK per approval matrix."
+    },
+    "steamticket": {
+      "canonical_path": "~/HermesProjects/repos/SteamTicket",
+      "origin_match": "nickhesson/steamticket",
+      "source_of_truth": "github",
+      "default_base": "origin/main",
+      "governing_docs": ["AGENTS.md", "CLAUDE.md", "README.md"],
+      "notes": "Observed parked on feature branch ios-bundle-iap — triage will flag ahead/behind vs origin/main; never assume local HEAD is main."
+    },
+    "tiny-rhythm": {
+      "canonical_path": "~/HermesProjects/repos/tiny-rhythm",
+      "origin_match": "",
+      "source_of_truth": "mac-mini",
+      "default_base": "HEAD",
+      "governing_docs": ["AGENTS.md", "CLAUDE.md", "README.md"],
+      "notes": "NO remote — this checkout is the only copy (restic backup is the safety net). Observed on branch claude/readiness-audit-fixes. no_remote warning is expected and correct."
+    },
+    "soundshed": {
+      "canonical_path": null,
+      "origin_match": "soundshed",
+      "source_of_truth": "github",
+      "default_base": "origin/main",
+      "governing_docs": ["AGENTS.md", "CLAUDE.md", "README.md"],
+      "notes": "Not cloned on the Mac mini (not in repos/ or Developer/). Triage blocks with a clone proposal; confirm exact GitHub URL with Nick before first clone (origin_match is a guess)."
+    },
+    "tec-engagement": {
+      "canonical_path": null,
+      "origin_match": "nickhesson/TEC-Engagement",
+      "source_of_truth": "github",
+      "default_base": "origin/main",
+      "governing_docs": ["AGENTS.md", "CLAUDE.md", "README.md"],
+      "notes": "AMBIGUOUS CANONICAL: two checkouts of the same origin exist (repos/TEC-Engagement and repos/TEC-Engagement-github-main, both on main). canonical_path stays null (= blocked) until Nick picks one; the loser should be archived."
+    },
+    "jaxandnoah-studio": {
+      "canonical_path": "~/HermesProjects/repos/jaxandnoah-studio",
+      "origin_match": "",
+      "source_of_truth": "mac-mini",
+      "default_base": "HEAD",
+      "governing_docs": ["AGENTS.md", "CLAUDE.md", "README.md"],
+      "notes": "No remote; drives the live studio cockpit/orchestrator — anything touching the running services on :8910/:8911/:9121 is runtime_config (APPROVAL_CARD), not local_code_patch."
+    },
+    "twitch-engagement-copilot": {
+      "canonical_path": "~/HermesProjects/repos/twitch-engagement-copilot-macbook-stage-20260616T004545Z",
+      "origin_match": "",
+      "source_of_truth": "macbook",
+      "default_base": "HEAD",
+      "governing_docs": ["AGENTS.md", "CLAUDE.md", "README.md"],
+      "notes": "Directory name marks it as a MacBook staging snapshot from 2026-06-16. sot=macbook means: read/propose lanes run DEGRADED with a probe instruction, write lanes are BLOCKED here until the MacBook state is proven or SOT is moved."
+    }
+  }
+}
