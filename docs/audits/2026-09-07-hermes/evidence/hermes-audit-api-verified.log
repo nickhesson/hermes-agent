@@ -1,0 +1,15 @@
+▶ running per-file parallel test suite via run_tests_parallel.py
+  (TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0; clean env)
+Discovered 1 test files (~197 tests) under ['tests/gateway/test_api_server.py']; running with -j 2
+[100.0% |   197/~197 | ✓197 | ✗  0] ✓ tests/gateway/test_api_server.py (197✓, 16.9s)
+
+=== Summary: 1 files, 197 tests passed, 0 failed (100% complete) in 16.9s (2 workers) ===
+  Durations cached to test_durations.json (1 files)
+
+=== Per-file subprocess time distribution ===
+  Files:   1
+  Total subprocess CPU-wall: 16.9s  (runner wall: 16.9s, parallelism: 2x)
+  P50: 16.88s  P90: 16.88s  P95: 16.88s  P99: 16.88s  Max: 16.88s
+  <1s: 0 files (0%)  <2s: 0 files (0%)
+  Top 10 slowest:
+     16.88s  tests/gateway/test_api_server.py

@@ -1,0 +1,98 @@
+▶ running per-file parallel test suite via run_tests_parallel.py
+  (TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0; clean env)
+Discovered 1 test files (~197 tests) under ['tests/gateway/test_api_server.py']; running with -j 1
+[100.0% |   197/~197 | ✓0 | ✗1] ✗ tests/gateway/test_api_server.py (1✗, 0.9s)
+
+  ╔╍ Failed: tests/gateway/test_api_server.py ╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍
+  ║ tests/gateway/test_api_server.py F
+  ║ 
+  ║ =================================== FAILURES ===================================
+  ║ ______________ TestTruncation.test_truncation_auto_limits_history ______________
+  ║ tests/gateway/test_api_server.py:3070: in test_truncation_auto_limits_history
+  ║     async with TestClient(TestServer(app)) as cli:
+  ║                ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  ║ .venv/lib/python3.13/site-packages/aiohttp/test_utils.py:533: in __aenter__
+  ║     await self.start_server()
+  ║ .venv/lib/python3.13/site-packages/aiohttp/test_utils.py:312: in start_server
+  ║     await self._server.start_server(loop=self._loop)
+  ║ .venv/lib/python3.13/site-packages/aiohttp/test_utils.py:141: in start_server
+  ║     _sock = self.socket_factory(self.host, self.port, family)
+  ║             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  ║ .venv/lib/python3.13/site-packages/aiohttp/test_utils.py:85: in get_port_socket
+  ║     s.bind((host, port))
+  ║ E   PermissionError: [Errno 1] Operation not permitted
+  ║ =============================== warnings summary ===============================
+  ║ tests/gateway/test_api_server.py::TestTruncation::test_truncation_auto_limits_history
+  ║   /Users/hermes/HermesProjects/repos/hermes-agent/tests/gateway/test_api_server.py:653: NotAppKeyWarning: It is recommended to use web.AppKey instances for keys.
+  ║   https://docs.aiohttp.org/en/stable/web_advanced.html#application-s-config
+  ║     app["api_server_adapter"] = adapter
+  ║ 
+  ║ -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+  ║ =========================== short test summary info ============================
+  ║ FAILED tests/gateway/test_api_server.py::TestTruncation::test_truncation_auto_limits_history
+  ║ !!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+  ║ ========================= 1 failed, 1 warning in 0.28s =========================
+  ║ Unclosed client session
+  ║ client_session: <aiohttp.client.ClientSession object at 0x10d619e80>
+  ║
+  ║  Repro: python -m pytest tests/gateway/test_api_server.py -x --tb=short
+  ╚╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍╍
+
+
+=== Summary: 1 files, 0 tests passed, 1 failed (100% complete) in 0.9s (1 workers) ===
+  Durations cached to test_durations.json (1 files)
+
+=== Per-file subprocess time distribution ===
+  Files:   1
+  Total subprocess CPU-wall: 0.9s  (runner wall: 0.9s, parallelism: 1x)
+  P50: 0.91s  P90: 0.91s  P95: 0.91s  P99: 0.91s  Max: 0.91s
+  <1s: 1 files (100%)  <2s: 1 files (100%)
+  Top 10 slowest:
+      0.91s  tests/gateway/test_api_server.py
+
+=== Failure output ===
+
+--- tests/gateway/test_api_server.py ---
+============================= test session starts ==============================
+platform darwin -- Python 3.13.13, pytest-9.0.2, pluggy-1.6.0
+Using --randomly-seed=338805480
+rootdir: /Users/hermes/HermesProjects/repos/hermes-agent
+configfile: pyproject.toml
+plugins: anyio-4.12.1, shard-0.1.2, timeout-2.4.0, randomly-4.1.0, asyncio-1.3.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collected 197 items
+Running 197 items in this shard
+
+tests/gateway/test_api_server.py F
+
+=================================== FAILURES ===================================
+______________ TestTruncation.test_truncation_auto_limits_history ______________
+tests/gateway/test_api_server.py:3070: in test_truncation_auto_limits_history
+    async with TestClient(TestServer(app)) as cli:
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+.venv/lib/python3.13/site-packages/aiohttp/test_utils.py:533: in __aenter__
+    await self.start_server()
+.venv/lib/python3.13/site-packages/aiohttp/test_utils.py:312: in start_server
+    await self._server.start_server(loop=self._loop)
+.venv/lib/python3.13/site-packages/aiohttp/test_utils.py:141: in start_server
+    _sock = self.socket_factory(self.host, self.port, family)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+.venv/lib/python3.13/site-packages/aiohttp/test_utils.py:85: in get_port_socket
+    s.bind((host, port))
+E   PermissionError: [Errno 1] Operation not permitted
+=============================== warnings summary ===============================
+tests/gateway/test_api_server.py::TestTruncation::test_truncation_auto_limits_history
+  /Users/hermes/HermesProjects/repos/hermes-agent/tests/gateway/test_api_server.py:653: NotAppKeyWarning: It is recommended to use web.AppKey instances for keys.
+  https://docs.aiohttp.org/en/stable/web_advanced.html#application-s-config
+    app["api_server_adapter"] = adapter
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/gateway/test_api_server.py::TestTruncation::test_truncation_auto_limits_history
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+========================= 1 failed, 1 warning in 0.28s =========================
+Unclosed client session
+client_session: <aiohttp.client.ClientSession object at 0x10d619e80>
+
+=== 1 file with test failures (1 test failed) ===
+  tests/gateway/test_api_server.py  (1 test failed)

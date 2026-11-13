@@ -1,0 +1,12 @@
+{
+  "runtime-scope-correction.md": "bfaca43bdaa26b44a83c2252f66f5501de291548acbd91c8268386c7b2451695",
+  "build-fix.patch": "6dec5a118a9ae401af115b01b8d9f71722ac8260dc0d85c410553430b003a0b9",
+  "assessment.md": "1d2e11cf5b195f70a36d8dd3b0d0b9e8aa04e981c6c27325ef9cf88b1c98b111",
+  "evidence/hermes-audit-cache.log": "78c915a9254899c9288d07a60d8ac386659bb8cee4036d9d6c74775021a2bdbf",
+  "evidence/hermes-audit-vite.log": "90fdab014c5054b7dca15ac110093b2280121bfb6c8a13aac7a495b3e42777b1",
+  "evidence/hermes-audit-tsc.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "evidence/hermes-audit-boundaries.log": "76ce030faf3f848134f0740db164ec530d25ec33e779b52f7f6a4cc9a0306a09",
+  "evidence/hermes-audit-api-baseline.log": "b98170c70d367d47099b46a607d687f4d0646a14f19057a1653c391d3ca87a0a",
+  "evidence/hermes-audit-api-verified.log": "eedeba945d4bced43bc0664f485454dabad0ddf1716d5830deaefd486ae924c8",
+  "evidence/hermes-audit-source-tests.log": "a0520ba4a893a21b4d4deb68ec3e619e5afa334ead3331031ed4b40720e0a492"
+}

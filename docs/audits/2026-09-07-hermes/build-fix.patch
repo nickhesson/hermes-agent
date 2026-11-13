@@ -1,0 +1,118 @@
+diff --git a/.github/workflows/typecheck.yml b/.github/workflows/typecheck.yml
+index dd2906629b..a5b544e244 100644
+--- a/.github/workflows/typecheck.yml
++++ b/.github/workflows/typecheck.yml
+@@ -48,4 +48,5 @@ jobs:
+       - uses: ./.github/actions/retry
+         with:
+           command: npm ci
++      - run: node --test apps/desktop/scripts/source-build.test.mjs
+       - run: npm run --prefix apps/desktop build
+diff --git a/apps/desktop/tsconfig.electron.json b/apps/desktop/tsconfig.electron.json
+index 0d25682602..3de6769b76 100644
+--- a/apps/desktop/tsconfig.electron.json
++++ b/apps/desktop/tsconfig.electron.json
+@@ -12,6 +12,7 @@
+     "exactOptionalPropertyTypes": false,
+     "ignoreDeprecations": "6.0",
+     "composite": true,
++    "noEmit": false,
+     "declaration": true,
+     "outDir": "build/electron-types"
+   },
+diff --git a/apps/desktop/tsconfig.json b/apps/desktop/tsconfig.json
+index 41a4b25a8b..9fd92fad55 100644
+--- a/apps/desktop/tsconfig.json
++++ b/apps/desktop/tsconfig.json
+@@ -14,6 +14,7 @@
+     "moduleResolution": "Bundler",
+     "resolveJsonModule": true,
+     "isolatedModules": true,
++    "noEmit": true,
+     "jsx": "react-jsx",
+     "paths": {
+       "@/*": ["./src/*"],
+diff --git a/apps/desktop/vite.config.ts b/apps/desktop/vite.config.ts
+index 7b5e162cd2..b147275fae 100644
+--- a/apps/desktop/vite.config.ts
++++ b/apps/desktop/vite.config.ts
+@@ -56,6 +56,9 @@ export default defineConfig({
+     }
+   },
+   resolve: {
++    // Older builds emitted JS beside TS sources. Prefer the maintained source
++    // on rebuilds without deleting files from an existing user's checkout.
++    extensions: ['.mjs', '.ts', '.tsx', '.js', '.jsx', '.json'],
+     alias: {
+       '@': path.resolve(__dirname, './src'),
+       '@hermes/shared': path.resolve(__dirname, '../shared/src'),
+diff --git a/apps/desktop/scripts/source-build.test.mjs b/apps/desktop/scripts/source-build.test.mjs
+new file mode 100644
+index 0000000000..b17f53fea4
+--- /dev/null
++++ b/apps/desktop/scripts/source-build.test.mjs
+@@ -0,0 +1,64 @@
++import assert from 'node:assert/strict'
++import { mkdtemp, writeFile, rm, realpath } from 'node:fs/promises'
++import os from 'node:os'
++import path from 'node:path'
++import { fileURLToPath } from 'node:url'
++import test from 'node:test'
++import ts from 'typescript'
++import { createServer } from 'vite'
++
++const desktop = fileURLToPath(new URL('../', import.meta.url))
++
++function options(name) {
++  const file = path.join(desktop, name)
++  const config = ts.readConfigFile(file, ts.sys.readFile)
++  assert.equal(config.error, undefined)
++  const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, desktop)
++  assert.deepEqual(parsed.errors, [])
++  return parsed.options
++}
++
++test('renderer emits nothing; referenced Electron project can still emit declarations', async () => {
++  const dir = await mkdtemp(path.join(os.tmpdir(), 'hermes-source-build-'))
++  try {
++    const source = path.join(dir, 'fixture.ts')
++    await writeFile(source, 'export const value: number = 1\n')
++    for (const [config, shouldEmit] of [
++      ['tsconfig.json', false],
++      ['tsconfig.electron.json', true]
++    ]) {
++      const writes = []
++      const compilerOptions = { ...options(config), incremental: false, composite: false }
++      const program = ts.createProgram([source], compilerOptions)
++      program.emit(undefined, (file) => writes.push(file))
++      assert.equal(writes.length > 0, shouldEmit, config)
++      if (shouldEmit) assert.ok(writes.some(file => file.endsWith('.d.ts')))
++    }
++  } finally {
++    await rm(dir, { recursive: true, force: true })
++  }
++})
++
++test('Vite resolves current TS/TSX over stale JS and still supports JS-only modules', async () => {
++  const dir = await mkdtemp(path.join(os.tmpdir(), 'hermes-source-resolve-'))
++  let server
++  try {
++    for (const file of ['entry.ts', 'model.ts', 'model.js', 'view.tsx', 'view.js', 'legacy.js']) {
++      await writeFile(path.join(dir, file), 'export const value = 1\n')
++    }
++    server = await createServer({
++      configFile: path.join(desktop, 'vite.config.ts'),
++      server: { middlewareMode: true, ws: false },
++      appType: 'custom'
++    })
++    for (const [specifier, expected] of [
++      ['./model', 'model.ts'], ['./view', 'view.tsx'], ['./legacy', 'legacy.js']
++    ]) {
++      const resolved = await server.pluginContainer.resolveId(specifier, path.join(dir, 'entry.ts'))
++      assert.equal(resolved?.id, await realpath(path.join(dir, expected)))
++    }
++  } finally {
++    await server?.close()
++    await rm(dir, { recursive: true, force: true })
++  }
++})

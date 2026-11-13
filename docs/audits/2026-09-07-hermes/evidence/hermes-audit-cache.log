@@ -1,0 +1,19 @@
+▶ running per-file parallel test suite via run_tests_parallel.py
+  (TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0; clean env)
+Discovered 3 test files (~38 tests) under ['tests/test_get_tool_definitions_cache_isolation.py', 'tests/run_agent/test_anthropic_prompt_cache_policy.py', 'tests/run_agent/test_background_review_cache_parity.py']; running with -j 2
+[  7.9% |     3/~38 | ✓3 | ✗0] ✓ tests/run_agent/test_background_review_cache_parity.py (3✓, 1.8s)
+[ 84.2% |    32/~38 | ✓32 | ✗ 0] ✓ tests/run_agent/test_anthropic_prompt_cache_policy.py (29✓, 1.9s)
+[100.0% |    38/~38 | ✓38 | ✗ 0] ✓ tests/test_get_tool_definitions_cache_isolation.py (6✓, 1.1s)
+
+=== Summary: 3 files, 38 tests passed, 0 failed (100% complete) in 3.0s (2 workers) ===
+  Durations cached to test_durations.json (3 files)
+
+=== Per-file subprocess time distribution ===
+  Files:   3
+  Total subprocess CPU-wall: 4.9s  (runner wall: 3.0s, parallelism: 2x)
+  P50: 1.85s  P90: 1.87s  P95: 1.87s  P99: 1.87s  Max: 1.87s
+  <1s: 0 files (0%)  <2s: 3 files (100%)
+  Top 10 slowest:
+      1.87s  tests/run_agent/test_anthropic_prompt_cache_policy.py
+      1.85s  tests/run_agent/test_background_review_cache_parity.py
+      1.15s  tests/test_get_tool_definitions_cache_isolation.py

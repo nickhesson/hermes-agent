@@ -1,0 +1,10 @@
+✔ renderer emits nothing; referenced Electron project can still emit declarations (508.135792ms)
+✔ Vite resolves current TS/TSX over stale JS and still supports JS-only modules (187.212958ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 981.866083
