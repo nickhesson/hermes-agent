@@ -8077,6 +8077,9 @@ def _default_spawn(
     worker_runtime_env = {
         "HOME",
         "PATH",
+        # Not a secret; the workspace pin below only overrides it for a real
+        # workspace dir, so a missing workspace keeps the inherited anchor.
+        "TERMINAL_CWD",
         "TERMINAL_MAX_FOREGROUND_TIMEOUT",
         "TERMINAL_TIMEOUT",
     }
