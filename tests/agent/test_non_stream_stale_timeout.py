@@ -207,3 +207,65 @@ def test_openai_codex_stale_floor_tiers():
 
     assert openai_codex_stale_timeout_floor(55_000) == 600.0
     assert openai_codex_stale_timeout_floor(120_000) == 900.0
+
+
+# ── long-context tiers + consecutive-stale escalation ─────────────────────
+
+
+def _fresh_env(monkeypatch, tmp_path, config: str = ""):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / ".env").write_text("", encoding="utf-8")
+    monkeypatch.delenv("HERMES_API_CALL_STALE_TIMEOUT", raising=False)
+    _write_config(tmp_path, config)
+
+
+def _chat_payload(tokens: int) -> dict:
+    return {"model": "m", "messages": [{"role": "user", "content": "x" * (tokens * 4)}]}
+
+
+def test_long_context_tiers_scale_past_240s(monkeypatch, tmp_path):
+    """A 342k-token call on a 1M-context model was killed at a flat 240s on
+    every retry (live log, Nov 2026). Larger contexts get larger ceilings."""
+    _fresh_env(monkeypatch, tmp_path)
+    agent = _make_agent(
+        tmp_path, provider="openai", base_url="https://api.openai.com/v1", model="gpt-5.4",
+    )
+    assert agent._compute_non_stream_stale_timeout(_chat_payload(150_000)) == 240.0
+    assert agent._compute_non_stream_stale_timeout(_chat_payload(342_000)) == 480.0
+    assert agent._compute_non_stream_stale_timeout(_chat_payload(600_000)) == 720.0
+
+
+def test_consecutive_stale_kills_escalate_threshold(monkeypatch, tmp_path):
+    _fresh_env(monkeypatch, tmp_path)
+    agent = _make_agent(
+        tmp_path, provider="openai", base_url="https://api.openai.com/v1", model="gpt-5.4",
+    )
+    payload = _chat_payload(342_000)
+    seen = []
+    for streak in (0, 1, 2, 5):
+        agent._consecutive_stale_streams = streak
+        seen.append(agent._compute_non_stream_stale_timeout(payload))
+    assert seen == [480.0, 600.0, 720.0, 720.0]  # +25% per kill, capped at +50%
+
+
+def test_reasoning_floor_models_still_escalate(monkeypatch, tmp_path):
+    """Built-in reasoning floors aren't user config, so retries still grow."""
+    _fresh_env(monkeypatch, tmp_path)
+    agent = _make_agent(
+        tmp_path, provider="openrouter", base_url="https://openrouter.ai/api/v1",
+        model="anthropic/claude-opus-4.6",
+    )
+    agent._consecutive_stale_streams = 0
+    first = agent._compute_non_stream_stale_timeout({"messages": []})
+    agent._consecutive_stale_streams = 1
+    assert agent._compute_non_stream_stale_timeout({"messages": []}) == first * 1.25
+
+
+def test_user_pinned_timeout_never_escalates(monkeypatch, tmp_path):
+    _fresh_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_API_CALL_STALE_TIMEOUT", "100")
+    agent = _make_agent(
+        tmp_path, provider="openai", base_url="https://api.openai.com/v1", model="gpt-5.4",
+    )
+    agent._consecutive_stale_streams = 3
+    assert agent._compute_non_stream_stale_timeout({"messages": []}) == 100.0

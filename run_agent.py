@@ -1286,11 +1286,39 @@ class AIAgent:
 
         from agent.chat_completion_helpers import estimate_request_context_tokens
         est_tokens = estimate_request_context_tokens(api_payload)
-        if est_tokens > 100_000:
-            return max(stale_base, 240.0)
-        if est_tokens > 50_000:
-            return max(stale_base, 150.0)
-        return stale_base
+        # Long-context tiers: prefill alone on a 1M-context model at 300k+
+        # tokens can exceed 240s, so a flat 240s ceiling killed healthy calls
+        # on every retry. Ceilings stay under the generic 15-minute stale
+        # timeout so a truly wedged provider still fails over.
+        if est_tokens > 500_000:
+            timeout = max(stale_base, 720.0)
+        elif est_tokens > 200_000:
+            timeout = max(stale_base, 480.0)
+        elif est_tokens > 100_000:
+            timeout = max(stale_base, 240.0)
+        elif est_tokens > 50_000:
+            timeout = max(stale_base, 150.0)
+        else:
+            timeout = stale_base
+
+        # Retrying the identical payload with the identical threshold after
+        # a stale kill repeats the same outcome. Give each consecutive retry
+        # a bit more time (+25%, capped at +50%) — only when the user hasn't
+        # pinned a stale timeout (built-in reasoning floors still escalate).
+        # The cross-turn give-up breaker (HERMES_STREAM_STALE_GIVEUP) still
+        # bounds total attempts.
+        user_pinned = (
+            get_provider_stale_timeout(self.provider, self.model) is not None
+            or os.getenv("HERMES_API_CALL_STALE_TIMEOUT") is not None
+        )
+        if not user_pinned and timeout != float("inf"):
+            try:
+                streak = int(getattr(self, "_consecutive_stale_streams", 0) or 0)
+            except (TypeError, ValueError):
+                streak = 0
+            if streak > 0:
+                timeout *= 1.0 + 0.25 * min(streak, 2)
+        return timeout
 
     def _codex_silent_hang_hint(self, model: Optional[str] = None) -> Optional[str]:
         """Return an actionable hint when this request matches a known
