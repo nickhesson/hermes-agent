@@ -1007,6 +1007,40 @@ class SessionStore:
         except Exception:
             return str(self.sessions_dir)
 
+    def _load_db_routing_locked(self, *, overwrite: bool) -> None:
+        """Read the state.db routing table into memory (lock held).
+
+        On failure, ``_db_routing_pending`` stays set so the read is retried
+        and ``_save`` will not replace the DB table with a partial index.
+        getattr: some tests build partially-initialized stores without
+        __init__ (same pattern as _prune_stale_sessions_locked).
+        """
+        self._db_routing_pending = False
+        _db = getattr(self, "_db", None)
+        if not _db:
+            return
+        loader = getattr(_db, "load_gateway_routing_entries", None)
+        if not callable(loader):
+            return
+        try:
+            rows = loader(scope=self._routing_scope())
+        except Exception as e:
+            self._db_routing_pending = True
+            logger.warning(
+                "gateway.session: state.db routing load failed (will retry; "
+                "DB routing writes paused until it succeeds): %s", e
+            )
+            return
+        for key, entry_json in rows.items():
+            if not overwrite and key in self._entries:
+                continue
+            try:
+                entry_data = json.loads(entry_json)
+                if isinstance(entry_data, dict):
+                    self._entries[key] = SessionEntry.from_dict(entry_data)
+            except (ValueError, KeyError, TypeError) as e:
+                logger.warning("Skipping invalid routing entry %r: %s", key, e)
+
     def _ensure_loaded_locked(self) -> None:
         """Load the routing index. Must be called with self._lock held.
 
@@ -1016,33 +1050,18 @@ class SessionStore:
         the DB doesn't have, then persisted to the DB on the next _save).
         """
         if self._loaded:
+            if getattr(self, "_db_routing_pending", False):
+                # A previous DB read failed (e.g. "database is locked").
+                # Retry, filling only keys not already in memory so updates
+                # made while degraded are not clobbered by older DB rows.
+                self._load_db_routing_locked(overwrite=False)
             return
 
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
 
-        # Primary: state.db gateway_routing table. getattr: some tests build
-        # partially-initialized stores without __init__ (same pattern as
-        # _prune_stale_sessions_locked).
-        db_had_entries = False
-        _db = getattr(self, "_db", None)
-        if _db:
-            loader = getattr(_db, "load_gateway_routing_entries", None)
-            if callable(loader):
-                try:
-                    for key, entry_json in loader(scope=self._routing_scope()).items():
-                        try:
-                            entry_data = json.loads(entry_json)
-                            if isinstance(entry_data, dict):
-                                self._entries[key] = SessionEntry.from_dict(entry_data)
-                        except (ValueError, KeyError, TypeError) as e:
-                            logger.warning(
-                                "Skipping invalid routing entry %r: %s", key, e
-                            )
-                    db_had_entries = bool(self._entries)
-                except Exception as e:
-                    logger.warning(
-                        "gateway.session: state.db routing load failed: %s", e
-                    )
+        # Primary: state.db gateway_routing table.
+        self._load_db_routing_locked(overwrite=True)
+        db_had_entries = bool(self._entries)
 
         # Legacy import: sessions.json (pre-migration installs, or entries
         # written by an older gateway after a downgrade). Only fills keys the
@@ -1194,6 +1213,12 @@ class SessionStore:
         # Primary: durable SQLite routing table.
         db_saved = False
         _db = getattr(self, "_db", None)
+        if _db and getattr(self, "_db_routing_pending", False):
+            # The DB index was never read successfully, so ``data`` may be
+            # missing rows that exist only in state.db. A full replace here
+            # would delete them; fall back to sessions.json until a retry
+            # loads the DB.
+            _db = None
         if _db:
             replacer = getattr(_db, "replace_gateway_routing_entries", None)
             if callable(replacer):

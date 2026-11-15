@@ -1,5 +1,6 @@
 """Tests for gateway session management."""
 import json
+import sqlite3
 import pytest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -1743,6 +1744,44 @@ class TestGatewayRoutingTable:
             scope=restarted._routing_scope()
         )
         assert entry.session_key in rows
+        restarted._db.close()
+
+    def test_failed_db_routing_load_does_not_wipe_db_index(self, tmp_path, monkeypatch):
+        """A transient DB read failure must not let _save replace the table
+        with a partial (JSON-only) index, and the read is retried later."""
+        config = GatewayConfig(write_sessions_json=False)
+        store = SessionStore(sessions_dir=tmp_path, config=config)
+        first = store.get_or_create_session(self._source("chat-1", "user-1"))
+        store._db.close()
+
+        restarted = SessionStore(sessions_dir=tmp_path, config=config)
+        real_loader = restarted._db.load_gateway_routing_entries
+        calls = {"n": 0}
+
+        def flaky_loader(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real_loader(*args, **kwargs)
+
+        monkeypatch.setattr(restarted._db, "load_gateway_routing_entries", flaky_loader)
+
+        # Creating a new session triggers a load (fails) and a save.
+        second = restarted.get_or_create_session(self._source("chat-2", "user-2"))
+        rows = real_loader(scope=restarted._routing_scope())
+        assert first.session_key in rows, "DB-only routing row was wiped"
+
+        # Next access retries the read and recovers the DB-only entry
+        # without clobbering the entry created while degraded.
+        recovered = restarted.get_or_create_session(self._source("chat-1", "user-1"))
+        assert recovered.session_id == first.session_id
+        assert restarted._entries[second.session_key].session_id == second.session_id
+        assert restarted._db_routing_pending is False
+
+        # Once recovered, saves reach the DB again with both entries.
+        restarted._save()
+        rows = real_loader(scope=restarted._routing_scope())
+        assert {first.session_key, second.session_key} <= set(rows)
         restarted._db.close()
 
     def test_db_entries_win_over_stale_json(self, tmp_path):
