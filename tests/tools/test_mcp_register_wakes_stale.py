@@ -42,6 +42,10 @@ def test_register_wakes_stale_cached_server(monkeypatch, tmp_path):
             self._registered_tool_names = [f"{name}__tool"]
 
     monkeypatch.setattr(mcp_tool, "_MCP_AVAILABLE", True)
+    # An earlier test may leave the background MCP loop running, in which
+    # case _signal_reconnect schedules event.set() on it asynchronously and
+    # the assertion below races the loop. Pin the synchronous path.
+    monkeypatch.setattr(mcp_tool, "_mcp_loop", None)
     stale = _Stale("parked-srv")
     alive = _Alive("healthy-srv")
     monkeypatch.setitem(mcp_tool._servers, "parked-srv", stale)
