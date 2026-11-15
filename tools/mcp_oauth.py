@@ -368,6 +368,8 @@ class HermesTokenStorage:
                 pass
         _write_json(self._tokens_path(), payload)
         logger.debug("OAuth tokens saved for %s", self._server_name)
+        # Fresh tokens supersede any earlier "provider rejected these" state.
+        self.clear_reauth_required()
 
     # -- client info -------------------------------------------------------
 
@@ -413,6 +415,7 @@ class HermesTokenStorage:
         """Delete all stored OAuth state for this server."""
         for p in (self._tokens_path(), self._client_info_path(), self._meta_path()):
             p.unlink(missing_ok=True)
+        self.clear_reauth_required()
 
     def snapshot(self) -> dict[str, bytes]:
         """Capture on-disk OAuth state so a failed re-auth can restore it.
@@ -487,6 +490,80 @@ class HermesTokenStorage:
     def has_cached_tokens(self) -> bool:
         """Return True if we have tokens on disk (may be expired)."""
         return self._tokens_path().exists()
+
+    # -- cross-process "needs interactive login" state ---------------------
+    # Background processes (cron ticks, gateway restarts) each build a fresh
+    # provider. Without shared state, every one of them re-sends a refresh
+    # the provider already rejected, then logs a full auth traceback. The
+    # marker records *which* tokens file was rejected (by mtime), so it goes
+    # stale on its own the moment ``hermes mcp login`` writes new tokens.
+
+    def _reauth_marker_path(self) -> Path:
+        return _get_token_dir() / f"{self._server_name}.reauth.json"
+
+    def _notice_path(self) -> Path:
+        return _get_token_dir() / f"{self._server_name}.notice.json"
+
+    def _tokens_mtime_ns(self) -> int | None:
+        try:
+            return self._tokens_path().stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def mark_reauth_required(self, reason: str) -> None:
+        """Record that the cached tokens can't be used without a browser login."""
+        try:
+            _write_json(self._reauth_marker_path(), {
+                "tokens_mtime_ns": self._tokens_mtime_ns(),
+                "reason": reason,
+                "marked_at": time.time(),
+            })
+        except OSError as exc:  # best-effort: never block auth on the marker
+            logger.debug("Could not write reauth marker for %s: %s", self._server_name, exc)
+
+    def reauth_required(self) -> bool:
+        """True when the current tokens file was already rejected.
+
+        A marker that refers to an older (or missing) tokens file is stale —
+        new tokens were written since — so it is removed and ignored.
+        """
+        data = _read_json(self._reauth_marker_path())
+        if data is None:
+            return False
+        if data.get("tokens_mtime_ns") == self._tokens_mtime_ns() and self.has_cached_tokens():
+            return True
+        self.clear_reauth_required()
+        return False
+
+    def clear_reauth_required(self) -> None:
+        for p in (self._reauth_marker_path(), self._notice_path()):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def should_emit_login_notice(self, interval: float = 6 * 3600) -> bool:
+        """Cross-process throttle for the "run `hermes mcp login`" warning.
+
+        Returns True at most once per ``interval`` seconds per server and
+        tokens state; callers log at DEBUG otherwise. Fails open (True) if the
+        notice file can't be read or written.
+        """
+        now = time.time()
+        state = self._tokens_mtime_ns()
+        data = _read_json(self._notice_path()) or {}
+        last = data.get("last_warned_at")
+        if (
+            isinstance(last, (int, float))
+            and data.get("tokens_mtime_ns") == state
+            and 0 <= now - last < interval
+        ):
+            return False
+        try:
+            _write_json(self._notice_path(), {"last_warned_at": now, "tokens_mtime_ns": state})
+        except OSError:
+            pass
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -894,6 +971,31 @@ def _maybe_preregister_client(
     logger.debug("Pre-registered client_id=%s for '%s'", client_id, storage._server_name)
 
 
+def _raise_if_unusable_tokens(server_name: str, storage: "HermesTokenStorage") -> None:
+    """Non-interactive guard: fail fast when no browser login can succeed.
+
+    Covers both "never logged in" and "cached tokens already rejected by the
+    provider" (see :meth:`HermesTokenStorage.reauth_required`). The second
+    case used to cost every background process a doomed refresh round-trip
+    plus a logged traceback.
+    """
+    if not storage.has_cached_tokens():
+        raise OAuthNonInteractiveError(
+            "MCP OAuth for "
+            f"'{server_name}': non-interactive environment and no cached tokens "
+            "found. The OAuth flow requires browser authorization. Run "
+            f"`hermes mcp login {server_name}` interactively first to complete "
+            "initial authorization, then cached tokens will be reused."
+        )
+    if storage.reauth_required():
+        raise OAuthNonInteractiveError(
+            "MCP OAuth for "
+            f"'{server_name}': cached tokens were rejected by the provider and "
+            "a browser login is required. Run "
+            f"`hermes mcp login {server_name}` interactively to re-authorize."
+        )
+
+
 def build_oauth_auth(
     server_name: str,
     server_url: str,
@@ -925,14 +1027,8 @@ def build_oauth_auth(
     cfg = dict(oauth_config or {})  # copy — we mutate _resolved_port
     storage = HermesTokenStorage(server_name)
 
-    if not _is_interactive() and not storage.has_cached_tokens():
-        raise OAuthNonInteractiveError(
-            "MCP OAuth for "
-            f"'{server_name}': non-interactive environment and no cached tokens "
-            "found. The OAuth flow requires browser authorization. Run "
-            f"`hermes mcp login {server_name}` interactively first to complete "
-            "initial authorization, then cached tokens will be reused."
-        )
+    if not _is_interactive():
+        _raise_if_unusable_tokens(server_name, storage)
 
     _configure_callback_port(cfg)
     client_metadata = _build_client_metadata(cfg)

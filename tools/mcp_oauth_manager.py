@@ -385,6 +385,33 @@ def _make_hermes_provider_class() -> Optional[type]:
                     self._hermes_server_name, exc,
                 )
 
+        async def _handle_refresh_response(self, response):  # type: ignore[override]
+            """Record a provider-rejected refresh so other processes skip it.
+
+            Only a 4xx answer to an actual refresh request (``invalid_grant``
+            and friends) proves the cached refresh token is dead; 5xx and
+            transport errors stay retryable. A 401 on a normal request is
+            *not* treated as proof — the SDK goes straight to browser auth
+            there without trying the refresh token, which may still work.
+
+            In a background process the following browser-auth attempt is
+            guaranteed to fail, so the marker lets the next background
+            process fail fast in ``_build_provider`` instead of repeating
+            the doomed refresh (and its traceback) every few minutes.
+            """
+            ok = await super()._handle_refresh_response(response)
+            status = getattr(response, "status_code", None)
+            if not ok and isinstance(status, int) and 400 <= status < 500:
+                from tools.mcp_oauth import HermesTokenStorage, _is_interactive
+
+                storage = self.context.storage
+                if not _is_interactive() and isinstance(storage, HermesTokenStorage):
+                    storage.mark_reauth_required(
+                        f"token refresh rejected by provider (HTTP {status}); "
+                        "browser login required"
+                    )
+            return ok
+
         async def async_auth_flow(self, request):  # type: ignore[override]
             # Pre-flow hook: ask the manager to refresh from disk if needed.
             # Any failure here is non-fatal — we just log and proceed with
@@ -429,6 +456,44 @@ def _make_hermes_provider_class() -> Optional[type]:
                 return
 
     return HermesMCPOAuthProvider
+
+
+class _QuietNonInteractiveOAuthFilter(logging.Filter):
+    """Collapse the SDK's "OAuth flow error" traceback for expected failures.
+
+    ``mcp.client.auth.oauth2`` logs every authorization failure with
+    ``logger.exception`` before re-raising. When the cause is our own
+    :class:`OAuthNonInteractiveError` (a background process that can't open a
+    browser) the traceback is noise: the error propagates to ``mcp_tool``,
+    which already logs one actionable line. Downgrade it to a single WARNING
+    line without ``exc_info``; every other OAuth error keeps its traceback.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        exc = record.exc_info[1] if record.exc_info else None
+        if exc is None:
+            return True
+        try:
+            from tools.mcp_oauth import OAuthNonInteractiveError
+        except Exception:  # pragma: no cover — defensive
+            return True
+        if isinstance(exc, OAuthNonInteractiveError):
+            record.msg = "OAuth flow stopped (non-interactive): %s"
+            record.args = (exc,)
+            record.exc_info = None
+            record.exc_text = None
+            record.levelno = logging.WARNING
+            record.levelname = "WARNING"
+        return True
+
+
+def _install_sdk_log_filter() -> None:
+    sdk_logger = logging.getLogger("mcp.client.auth.oauth2")
+    if not any(isinstance(f, _QuietNonInteractiveOAuthFilter) for f in sdk_logger.filters):
+        sdk_logger.addFilter(_QuietNonInteractiveOAuthFilter())
+
+
+_install_sdk_log_filter()
 
 
 # Cached at import time. Tested and used by :class:`MCPOAuthManager`.
@@ -516,12 +581,12 @@ class MCPOAuthManager:
         # Local imports avoid circular deps at module import time.
         from tools.mcp_oauth import (
             HermesTokenStorage,
-            OAuthNonInteractiveError,
             _OAUTH_AVAILABLE,
             _build_client_metadata,
             _configure_callback_port,
             _is_interactive,
             _maybe_preregister_client,
+            _raise_if_unusable_tokens,
             _redirect_handler,
             _wait_for_callback,
         )
@@ -532,14 +597,8 @@ class MCPOAuthManager:
         cfg = dict(entry.oauth_config or {})
         storage = HermesTokenStorage(server_name)
 
-        if not _is_interactive() and not storage.has_cached_tokens():
-            raise OAuthNonInteractiveError(
-                "MCP OAuth for "
-                f"'{server_name}': non-interactive environment and no "
-                "cached tokens found. Run `hermes mcp login "
-                f"{server_name}` interactively first to complete initial "
-                "authorization."
-            )
+        if not _is_interactive():
+            _raise_if_unusable_tokens(server_name, storage)
 
         _configure_callback_port(cfg)
         client_metadata = _build_client_metadata(cfg)

@@ -2366,7 +2366,10 @@ class MCPServerTask:
                     self.name, url, config.get("oauth"),
                 )
             except Exception as exc:
-                logger.warning("MCP OAuth setup failed for '%s': %s", self.name, exc)
+                # Needs-login errors are re-logged (throttled) by the initial
+                # auth handler in run(); avoid a second line per process.
+                _log = logger.debug if _is_needs_login_error(exc) else logger.warning
+                _log("MCP OAuth setup failed for '%s': %s", self.name, exc)
                 raise
 
         sampling_kwargs = self._sampling.session_kwargs() if self._sampling else {}
@@ -2760,7 +2763,12 @@ class MCPServerTask:
                 # (Ported from Kilo Code's MCP resilience fix.)
                 if not self._ready.is_set():
                     if _is_auth_error(exc):
-                        logger.warning(
+                        _log = (
+                            logger.warning
+                            if _should_warn_initial_auth_failure(self.name, exc)
+                            else logger.debug
+                        )
+                        _log(
                             "MCP server '%s' failed initial OAuth authentication, "
                             "not retrying automatically: %s",
                             self.name, exc,
@@ -3171,6 +3179,45 @@ def _get_auth_error_types() -> tuple:
         pass
     _AUTH_ERROR_TYPES = tuple(types)
     return _AUTH_ERROR_TYPES
+
+
+def _is_needs_login_error(exc: BaseException) -> bool:
+    """True for "a browser login is required but nobody is here" failures."""
+    try:
+        from tools.mcp_oauth import OAuthNonInteractiveError
+    except ImportError:  # pragma: no cover — OAuth module always present
+        return False
+    seen: set[int] = set()
+    stack = [exc]
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, OAuthNonInteractiveError):
+            return True
+        stack.extend(getattr(cur, "exceptions", ()) or ())
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        if cur.__context__ is not None:
+            stack.append(cur.__context__)
+    return False
+
+
+def _should_warn_initial_auth_failure(server_name: str, exc: BaseException) -> bool:
+    """Throttle the needs-login warning across processes (cron, restarts).
+
+    Every background process re-discovers the same missing login; the first
+    one in each 6h window warns, the rest log at DEBUG. Other auth failures
+    always warn.
+    """
+    if not _is_needs_login_error(exc):
+        return True
+    try:
+        from tools.mcp_oauth import HermesTokenStorage
+        return HermesTokenStorage(server_name).should_emit_login_notice()
+    except Exception:  # pragma: no cover — fail open
+        return True
 
 
 def _is_auth_error(exc: BaseException) -> bool:
