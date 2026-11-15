@@ -394,6 +394,45 @@ def _hermetic_environment(tmp_path, monkeypatch):
     monkeypatch.delenv("GMI_BASE_URL", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_claude_keychain(request, monkeypatch):
+    """Never read the developer's real Claude Code OAuth token from the Keychain.
+
+    On macOS, ``read_claude_code_credentials`` shells out to ``security
+    find-generic-password`` before trying any file, and that bypasses every
+    HOME / ``Path.home()`` redirect a test sets up. Without this stub a dev
+    box that is signed in to Claude Code makes credential-resolution tests
+    pick up (and print in assertion diffs) the real token. Tests that drive
+    the helper with a stubbed ``subprocess.run`` opt out with
+    ``@pytest.mark.real_keychain``.
+    """
+    if request.node.get_closest_marker("real_keychain"):
+        return
+    try:
+        from agent import anthropic_adapter as _aa
+    except Exception:
+        return
+    monkeypatch.setattr(
+        _aa, "_read_claude_code_credentials_from_keychain", lambda: None,
+        raising=False,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_last_known_cwd(monkeypatch):
+    """Give every test an empty ``tools.file_tools._last_known_cwd`` registry.
+
+    Every owned live-cwd read mirrors the cwd into this module-level dict
+    (#26211), so one test resolving a path left its tmp worktree as the
+    durable anchor for whichever test ran next in the same file — relative
+    paths then resolved into a dead test's directory. Only reset when the
+    module is already loaded; a later import starts empty anyway.
+    """
+    ft = sys.modules.get("tools.file_tools")
+    if ft is not None and hasattr(ft, "_last_known_cwd"):
+        monkeypatch.setattr(ft, "_last_known_cwd", {})
+
+
 # Backward-compat alias — old tests reference this fixture name. Keep it
 # as a no-op wrapper so imports don't break.
 @pytest.fixture(autouse=True)
@@ -710,16 +749,44 @@ def _live_system_guard(request, monkeypatch):
             tokens = cmd_str.split()
         return any(verb in tokens for verb in _MUTATING_VERBS)
 
+    # Tokens after which the next word is a program, not an argument.
+    _CMD_PREFIXES = {
+        ";", "&&", "||", "|", "&", "sudo", "env", "exec", "nohup",
+        "xargs", "nice", "time", "command",
+    }
+
+    def _command_heads(tokens) -> list:
+        """Basenames of tokens in command position (argv[0], after ``sudo``…).
+
+        Arguments are never treated as programs: ``rg 'real skill' dir``
+        must not look like a call to the ``skill`` process killer.
+        """
+        heads = []
+        expect_cmd = True
+        for tok in tokens:
+            if expect_cmd and "=" in tok and not tok.startswith("-"):
+                continue  # VAR=value before the program
+            if tok in _CMD_PREFIXES:
+                expect_cmd = True
+                continue
+            if expect_cmd:
+                heads.append(tok.rsplit("/", 1)[-1].rsplit("\\", 1)[-1])
+                expect_cmd = False
+        return heads
+
     def _is_process_killer(cmd) -> bool:
         cmd_str = _cmd_to_string(cmd)
-        try:
-            tokens = _shlex.split(cmd_str)
-        except ValueError:
-            tokens = cmd_str.split()
+        if isinstance(cmd, (list, tuple)):
+            # Real argv: keep argument boundaries instead of re-splitting.
+            tokens = [str(t) for t in cmd]
+        else:
+            try:
+                tokens = _shlex.split(cmd_str)
+            except ValueError:
+                tokens = cmd_str.split()
         if not tokens:
             return False
-        for tok in tokens:
-            head = tok.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        for head in _command_heads(tokens):
             if head in _PROCESS_KILLERS:
                 low = cmd_str.lower()
                 # pkill -f pattern: catch hermes-themed patterns + a

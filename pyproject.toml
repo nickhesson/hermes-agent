@@ -361,6 +361,7 @@ testpaths = ["tests"]
 markers = [
     "integration: marks tests requiring external services (API keys, Modal, etc.)",
     "real_concurrent_gate: opt out of the autouse stub that disables _detect_concurrent_hermes_instances",
+    "real_keychain: opt out of the autouse stub that blocks reading Claude Code credentials from the real macOS Keychain",
 ]
 # integration tests take way too long to run in the normal CI environments
 addopts = "-m 'not integration'"

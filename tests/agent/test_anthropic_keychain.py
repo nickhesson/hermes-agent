@@ -3,6 +3,11 @@
 import json
 from unittest.mock import patch, MagicMock
 
+import pytest
+
+# These tests stub subprocess.run / platform.system themselves.
+pytestmark = pytest.mark.real_keychain
+
 
 from agent.anthropic_adapter import (
     _read_claude_code_credentials_from_keychain,
