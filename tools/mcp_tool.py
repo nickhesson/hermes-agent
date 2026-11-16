@@ -728,6 +728,18 @@ class InvalidMcpUrlError(ValueError):
     """
 
 
+class McpCredentialsRejectedError(ConnectionError):
+    """Raised when a non-OAuth HTTP MCP server rejects its static credentials.
+
+    Both the cheap HEAD/GET probe and a JSON-RPC ``initialize`` POST returned
+    HTTP 401 with the configured headers, so the token/API key is wrong,
+    expired or revoked. Every retry would get the same 401, so the
+    reconnect-backoff loop and parked self-probes are skipped: the server is
+    reported failed once with an actionable message until the credentials
+    change and MCP is reloaded.
+    """
+
+
 class NonMcpEndpointError(ConnectionError):
     """Raised when an HTTP MCP URL serves a non-MCP response.
 
@@ -2308,6 +2320,46 @@ class MCPServerTask:
                         )
                         if post_ct in self._MCP_CONTENT_TYPES:
                             resp = post_resp
+                # A 401 on HEAD/GET alone is not conclusive (some servers
+                # only authenticate the JSON-RPC POST), so confirm with the
+                # real initialize request before declaring the credentials
+                # rejected.
+                if resp.status_code == 401:
+                    init_resp = await client.post(
+                        url,
+                        headers={
+                            **probe_headers,
+                            "Content-Type": "application/json",
+                            "Accept": "application/json, text/event-stream",
+                        },
+                        content=(
+                            '{"jsonrpc":"2.0","id":"_probe",'
+                            '"method":"initialize",'
+                            '"params":{"protocolVersion":"2025-03-26",'
+                            '"capabilities":{},'
+                            '"clientInfo":{"name":"hermes-probe",'
+                            '"version":"0.1"}}}'
+                        ),
+                    )
+                    if init_resp.status_code == 401:
+                        has_auth = any(
+                            k.lower() in ("authorization", "x-api-key", "api-key")
+                            for k in probe_headers
+                        )
+                        hint = (
+                            "the configured credentials were rejected — check "
+                            "the token/API key in this server's `headers` "
+                            "(or the env var it references)"
+                            if has_auth
+                            else "the server requires authentication but no "
+                            "Authorization header is configured — add one under "
+                            "`headers`, or set `auth: oauth` if it uses OAuth"
+                        )
+                        raise McpCredentialsRejectedError(
+                            f"MCP server '{self.name}' at {url} returned HTTP 401 "
+                            f"to initialize: {hint}. Not retrying; fix the "
+                            "credentials and reload MCP (/reload-mcp or restart)."
+                        )
         except _httpx.HTTPError:
             return  # DNS/connect/timeout/transport error — let the SDK try.
 
@@ -2679,7 +2731,7 @@ class MCPServerTask:
                         ssl_verify=config.get("ssl_verify", True),
                         client_cert=_resolve_client_cert(self.name, config),
                     )
-                except NonMcpEndpointError as exc:
+                except (NonMcpEndpointError, McpCredentialsRejectedError) as exc:
                     logger.warning("%s", exc)
                     self._error = exc
                     self._ready.set()

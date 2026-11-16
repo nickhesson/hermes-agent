@@ -29,7 +29,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from tools.mcp_tool import MCPServerTask, NonMcpEndpointError
+from tools.mcp_tool import MCPServerTask, McpCredentialsRejectedError, NonMcpEndpointError
 
 
 def _make_task(name: str = "probe_srv") -> MCPServerTask:
@@ -160,12 +160,55 @@ def test_missing_content_type_passes():
         asyncio.run(task._preflight_content_type(f"{base}/mcp", timeout=5.0))
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 500, 503])
+@pytest.mark.parametrize("status", [403, 404, 500, 503])
 def test_non_2xx_responses_pass(status):
-    """4xx/5xx are auth challenges or transient errors — let the SDK handle."""
+    """Other 4xx/5xx may be rate limits or transient — let the SDK handle."""
     task = _make_task()
     with _serve(_handler(status=status, content_type="text/html")) as base:
         asyncio.run(task._preflight_content_type(f"{base}/mcp", timeout=5.0))
+
+
+# ---------------------------------------------------------------------------
+# Reject: static credentials refused (401 confirmed by initialize POST)
+# ---------------------------------------------------------------------------
+
+def test_401_confirmed_by_initialize_raises_credentials_rejected():
+    task = _make_task("gh_ro")
+    seen: list = []
+    with _serve(_handler(status=401, content_type="application/json", record=seen)) as base:
+        with pytest.raises(McpCredentialsRejectedError) as exc_info:
+            asyncio.run(task._preflight_content_type(
+                f"{base}/mcp",
+                headers={"Authorization": "Bearer bad"},
+                timeout=5.0,
+            ))
+    msg = str(exc_info.value)
+    assert "gh_ro" in msg and "401" in msg
+    assert "credentials were rejected" in msg
+    assert "Bearer bad" not in msg  # token never echoed
+    assert seen[-1] == "POST"
+
+
+def test_401_without_auth_header_hints_missing_header():
+    task = _make_task()
+    with _serve(_handler(status=401, content_type="application/json")) as base:
+        with pytest.raises(McpCredentialsRejectedError) as exc_info:
+            asyncio.run(task._preflight_content_type(f"{base}/mcp", timeout=5.0))
+    assert "no Authorization header" in str(exc_info.value)
+
+
+def test_401_on_head_but_initialize_accepted_passes():
+    """Servers that only authenticate the JSON-RPC POST must still connect."""
+    task = _make_task()
+    with _serve(_handler(status=401, content_type="application/json",
+                         post_status=200, post_body=b"{}")) as base:
+        asyncio.run(task._preflight_content_type(
+            f"{base}/mcp", headers={"Authorization": "Bearer ok"}, timeout=5.0,
+        ))
+
+
+def test_credentials_rejected_is_connection_error():
+    assert issubclass(McpCredentialsRejectedError, ConnectionError)
 
 
 def test_network_error_passes():
