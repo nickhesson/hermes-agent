@@ -942,3 +942,17 @@ class TestProbeApiModelsUserAgent:
         assert ua and ua.startswith("hermes-cli/")
         # No Authorization was set, but UA must still be present.
         assert req.get_header("Authorization") is None
+
+
+def test_curated_catalog_name_is_not_auto_corrected_to_live_variant():
+    """A model Hermes ships in its curated catalog must be accepted as-is even
+    when the live listing only has a near-identical name (opencode.ai renamed
+    deepseek-v4-flash → deepseek-v4.1-flash and /model silently switched)."""
+    result = _validate(
+        "deepseek-v4-flash",
+        provider="opencode-go",
+        api_models=["deepseek-v4.1-flash", "deepseek-v4-pro"],
+    )
+    assert result["accepted"] is True
+    assert result.get("corrected_model") is None
+    assert "curated catalog" in result["message"]
