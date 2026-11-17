@@ -82,15 +82,17 @@ class TestGitPushForceLongOptionAbbreviation:
         dangerous, _, _ = detect_dangerous_command("git push -f origin main")
         assert dangerous is True
 
-    def test_git_push_no_force_not_flagged(self):
-        dangerous, _, _ = detect_dangerous_command("git push origin main")
-        assert dangerous is False
+    # Every `git push` needs approval (studio publish guard), so these assert
+    # only that a non-force push is not reported as a FORCE push.
+    def test_git_push_no_force_not_flagged_as_force(self):
+        _, _, desc = detect_dangerous_command("git push origin main")
+        assert "force" not in (desc or "").lower()
 
-    def test_git_push_set_upstream_not_flagged(self):
-        dangerous, _, _ = detect_dangerous_command(
+    def test_git_push_set_upstream_not_flagged_as_force(self):
+        _, _, desc = detect_dangerous_command(
             "git push --set-upstream origin feature"
         )
-        assert dangerous is False
+        assert "force" not in (desc or "").lower()
 
 
 class TestFullFormRegressions:

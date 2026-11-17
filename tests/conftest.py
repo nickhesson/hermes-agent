@@ -326,6 +326,23 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
 
 
 @pytest.fixture(autouse=True)
+def _restore_os_environ():
+    """Undo env vars a test's code under test set directly in ``os.environ``.
+
+    ``load_gateway_config`` (and other config bridges) export settings such as
+    ``SLACK_ALLOWED_CHANNELS`` straight into ``os.environ``. monkeypatch only
+    restores keys a test touched itself, so those exports leaked into every
+    later test in the same file. Declared before ``_hermetic_environment`` so
+    its teardown runs last and restores the pre-test snapshot.
+    """
+    saved = dict(os.environ)
+    yield
+    if dict(os.environ) != saved:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_environment(tmp_path, monkeypatch):
     """Blank out all credential/behavioral env vars so local and CI match.
 
@@ -431,6 +448,27 @@ def _fresh_last_known_cwd(monkeypatch):
     ft = sys.modules.get("tools.file_tools")
     if ft is not None and hasattr(ft, "_last_known_cwd"):
         monkeypatch.setattr(ft, "_last_known_cwd", {})
+
+
+@pytest.fixture(autouse=True)
+def _no_real_qwen_cli_creds(request, tmp_path, monkeypatch):
+    """Point ``~/.qwen/oauth_creds.json`` at a per-test tempdir.
+
+    HOME is deliberately not redirected (see _hermetic_environment), and the
+    Qwen CLI token path is built from ``Path.home()``. A test that refreshed
+    or saved Qwen tokens without the ``qwen_env`` fixture wrote fixture
+    tokens into the developer's real ``~/.qwen``, which the credential pool
+    then seeded into every later run. Tests asserting the real location opt
+    out with ``@pytest.mark.real_home_paths``.
+    """
+    if request.node.get_closest_marker("real_home_paths"):
+        return
+    try:
+        from hermes_cli import auth as _auth
+    except Exception:
+        return
+    fake = tmp_path / "home_qwen" / ".qwen" / "oauth_creds.json"
+    monkeypatch.setattr(_auth, "_qwen_cli_auth_path", lambda: fake, raising=False)
 
 
 # Backward-compat alias — old tests reference this fixture name. Keep it

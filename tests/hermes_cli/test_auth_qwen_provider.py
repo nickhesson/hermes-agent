@@ -77,6 +77,7 @@ def qwen_env(tmp_path, monkeypatch):
 # _qwen_cli_auth_path
 # ---------------------------------------------------------------------------
 
+@pytest.mark.real_home_paths
 def test_qwen_cli_auth_path_returns_expected_location():
     path = _qwen_cli_auth_path()
     assert path == Path.home() / ".qwen" / "oauth_creds.json"
