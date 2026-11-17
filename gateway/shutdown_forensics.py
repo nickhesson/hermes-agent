@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -194,6 +195,30 @@ def snapshot_shutdown_context(received_signal: Any = None) -> Dict[str, Any]:
     return ctx
 
 
+
+def _bounded_bash_argv(script: str, timeout_seconds: float) -> List[str]:
+    """argv running *script* under bash, killed after *timeout_seconds*.
+
+    GNU ``timeout`` is not installed on macOS (coreutils ships it as
+    ``gtimeout`` via Homebrew), and launching a missing binary made
+    ``spawn_async_diagnostic`` return None there, so the gateway never
+    captured a shutdown snapshot. Fall back to a Python wrapper, which is
+    always available because it is the interpreter running the gateway.
+    """
+    for name in ("timeout", "gtimeout"):
+        binary = shutil.which(name)
+        if binary:
+            return [binary, f"{timeout_seconds:.0f}", "bash", "-c", script]
+    wrapper = (
+        "import subprocess, sys\n"
+        "try:\n"
+        "    subprocess.run(['bash', '-c', sys.argv[1]], timeout=float(sys.argv[2]))\n"
+        "except subprocess.TimeoutExpired:\n"
+        "    sys.exit(124)\n"
+    )
+    return [sys.executable, "-c", wrapper, script, str(float(timeout_seconds))]
+
+
 def spawn_async_diagnostic(
     log_path: Path,
     signal_name: str,
@@ -230,11 +255,12 @@ def spawn_async_diagnostic(
         f"echo '=== shutdown diagnostic @ {signal_name} ==='; "
         "echo '--- date ---'; date -u +%Y-%m-%dT%H:%M:%SZ; "
         "echo '--- ps auxf (top 60 by cpu) ---'; "
-        "ps auxf --sort=-pcpu 2>/dev/null | head -60; "
+        # GNU ps first; BSD/macOS ps has no f/--sort, so fall back to -r (by cpu).
+        "{ ps auxf --sort=-pcpu 2>/dev/null || ps aux -r 2>/dev/null; } | head -60; "
         "echo '--- pstree of self ---'; "
         f"pstree -plau {os.getpid()} 2>/dev/null | head -40 || true; "
         "echo '--- /proc/loadavg ---'; "
-        "cat /proc/loadavg 2>/dev/null || true; "
+        "cat /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg 2>/dev/null || true; "
         "echo '--- recent dmesg (oom/killed) ---'; "
         "dmesg -T 2>/dev/null | tail -20 || journalctl --user -n 20 --no-pager 2>/dev/null | tail -20 || true; "
         "echo '=== end ==='"
@@ -255,7 +281,7 @@ def spawn_async_diagnostic(
         # start_new_session, a SIGKILL on our cgroup takes the diag down
         # before it can flush.
         proc = subprocess.Popen(
-            ["timeout", f"{timeout_seconds:.0f}", "bash", "-c", script],
+            _bounded_bash_argv(script, timeout_seconds),
             stdout=fd,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
