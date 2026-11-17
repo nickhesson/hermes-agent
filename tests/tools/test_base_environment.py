@@ -6,6 +6,7 @@ init_session() failure handling, and the CWD marker contract.
 
 from unittest.mock import MagicMock
 
+from tools.environments import base as base_env
 from tools.environments.base import BaseEnvironment
 
 
@@ -124,7 +125,7 @@ class TestAtomicSnapshotWrite:
         env = _TestableEnv()
         env._snapshot_ready = True
         wrapped = env._wrap_command("echo hi", "/tmp")
-        assert "$BASHPID" in wrapped
+        assert base_env.SNAPSHOT_WRITER_ID in wrapped
         # The bare $$ temp form must be gone.
         assert ".tmp.$$" not in wrapped
 
@@ -138,10 +139,10 @@ class TestAtomicSnapshotWrite:
         wrapped = env._wrap_command("echo hi", "/tmp")
         # The static path (with its space) is shlex-quoted as a single word, with
         # $BASHPID appended OUTSIDE the quotes so it still expands at runtime.
-        assert "'/tmp/has space/hermes-snap-x.sh.tmp.'$BASHPID" in wrapped
+        assert "'/tmp/has space/hermes-snap-x.sh.tmp.'" + base_env.SNAPSHOT_WRITER_ID in wrapped
         # The space must never appear bare/unquoted in the temp token (that would
         # word-split into two args and break the redirect/mv).
-        assert " space/hermes-snap-x.sh.tmp.$BASHPID" not in wrapped
+        assert " space/hermes-snap-x.sh.tmp." + base_env.SNAPSHOT_WRITER_ID not in wrapped
 
     def test_wrap_command_mv_chained_on_export_success(self):
         """A failed/partial ``export -p`` must NOT mv a torn temp over a good
@@ -171,7 +172,7 @@ class TestAtomicSnapshotWrite:
             pass
         boot = captured.get("cmd", "")
         assert ".tmp." in boot and "mv -f " in boot, boot
-        assert "$BASHPID" in boot
+        assert base_env.SNAPSHOT_WRITER_ID in boot
         assert ".tmp.$$" not in boot
 
     def test_snapshot_writes_use_private_umask_after_user_command(self):
@@ -225,7 +226,9 @@ class TestAtomicSnapshotConcurrencyBehavioral:
         import shlex
         snap = str(tmp_path / "hermes-snap-x.sh")
         _q = shlex.quote
-        _snap_tmp = _q(snap + ".tmp.") + "$BASHPID"
+        from tools.environments import base as base_env
+        # The real emitted suffix — must hold on macOS /bin/bash 3.2 too.
+        _snap_tmp = _q(snap + ".tmp.") + base_env.SNAPSHOT_WRITER_ID
         # One writer iteration = the exact atomic sequence _wrap_command emits.
         writer = (
             "for i in $(seq 1 80); do "

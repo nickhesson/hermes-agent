@@ -186,6 +186,16 @@ def _file_mtime_key(host_path: str) -> tuple[float, int] | None:
 # ---------------------------------------------------------------------------
 
 
+
+# Per-writer-unique suffix for snapshot temp files (#38249). ``$BASHPID`` is
+# the real subshell PID, but it only exists in bash >= 4.0: macOS ships
+# /bin/bash 3.2, where it expands to "" — every concurrent writer then shares
+# one temp name and the snapshot tears again. The fallback costs nothing on
+# modern bash (the default is only evaluated when BASHPID is empty); on 3.2
+# ``exec sh`` replaces the command-substitution child, so its $PPID is the
+# writer subshell's own PID.
+SNAPSHOT_WRITER_ID = "${BASHPID:-$(exec sh -c 'echo $PPID')}"
+
 class ProcessHandle(Protocol):
     """Duck type that every backend's _run_bash() must return.
 
@@ -393,7 +403,7 @@ class BaseEnvironment(ABC):
         # and is genuinely unique per writer, which closes the race.  The
         # static path is shlex-quoted (Windows/Git-Bash drive letters, spaces)
         # with ``$BASHPID`` left outside the quotes so it still expands.
-        _snap_tmp = shlex.quote(self._snapshot_path + ".tmp.") + "$BASHPID"
+        _snap_tmp = shlex.quote(self._snapshot_path + ".tmp.") + SNAPSHOT_WRITER_ID
         bootstrap = (
             f"umask 077\n"
             f"export -p > {_snap_tmp}\n"
@@ -479,7 +489,7 @@ class BaseEnvironment(ABC):
         # subshell PID — unique per concurrent ``&``-launched writer — so two
         # writers never share a temp name and clobber each other before the mv.
         # Static path shlex-quoted (Windows/spaces); ``$BASHPID`` left to expand.
-        _snap_tmp = shlex.quote(self._snapshot_path + ".tmp.") + "$BASHPID"
+        _snap_tmp = shlex.quote(self._snapshot_path + ".tmp.") + SNAPSHOT_WRITER_ID
 
         parts = []
 
