@@ -813,3 +813,23 @@ def test_cmd_install_realtime_skips_when_deps_present(capsys):
     assert sudo_calls == [], f"unexpected sudo invocation: {sudo_calls}"
     out = capsys.readouterr().out
     assert "already installed" in out
+
+
+def test_node_subcommand_reports_import_failure_instead_of_nameerror(monkeypatch, capsys):
+    """When the node CLI can't be imported, ``hermes meet node`` must print the
+    reason. The fallback closed over the ``except ... as e`` name, which Python
+    unbinds when the block ends — dispatch raised NameError instead."""
+    import argparse
+    import sys
+
+    from plugins.google_meet import cli as meet_cli
+
+    # A None entry makes ``from plugins.google_meet.node.cli import ...`` raise.
+    monkeypatch.setitem(sys.modules, "plugins.google_meet.node.cli", None)
+
+    parser = argparse.ArgumentParser()
+    meet_cli.register_cli(parser)
+    args = parser.parse_args(["node"])
+
+    assert args.func(args) == 1
+    assert "module unavailable" in capsys.readouterr().out

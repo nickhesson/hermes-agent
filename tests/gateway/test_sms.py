@@ -561,3 +561,22 @@ class TestWebhookSignatureEnforcement:
         request = self._mock_request(oversized, content_length=None)
         resp = await adapter._handle_webhook(request)
         assert resp.status == 413
+
+
+# ── Standalone (out-of-process) sender ──────────────────────────────
+
+class TestSmsStandaloneMarkdownStrip:
+    """The standalone sender strips markdown before calling Twilio.
+
+    Regression: ``_strip_markdown_for_sms`` used ``re`` without importing it,
+    so every out-of-process SMS (cron delivery, send_message) raised
+    NameError once Twilio was configured.
+    """
+
+    def test_strip_markdown_for_sms(self):
+        from plugins.platforms.sms.adapter import _strip_markdown_for_sms
+
+        out = _strip_markdown_for_sms(
+            "# Title\n**bold** and `code` and [link](https://example.com)\n\n\n\nend"
+        )
+        assert out == "Title\nbold and code and link\n\nend"

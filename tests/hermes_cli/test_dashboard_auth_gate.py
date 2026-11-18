@@ -15,6 +15,23 @@ from fastapi.testclient import TestClient
 from hermes_cli import web_server
 
 
+_UNSET = object()
+
+
+@pytest.fixture(autouse=True)
+def _restore_auth_required():
+    """The ``start_server`` tests below leave ``app.state.auth_required`` set
+    to True on the shared app. Whichever loopback test ran after one of them
+    was served the login gate instead of the SPA (order-dependent failure)."""
+    prev = getattr(web_server.app.state, "auth_required", _UNSET)
+    yield
+    if prev is _UNSET:
+        if hasattr(web_server.app.state, "auth_required"):
+            del web_server.app.state.auth_required
+    else:
+        web_server.app.state.auth_required = prev
+
+
 @pytest.fixture
 def client_loopback():
     # Pin the bound-host state for host_header_middleware so requests with

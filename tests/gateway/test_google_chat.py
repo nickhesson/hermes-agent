@@ -2640,6 +2640,39 @@ class TestSupervisorReconnect:
 # ===========================================================================
 
 
+def _ensure_google_chat_registered():
+    """Force the plugin system to register the Google Chat adapter.
+
+    The adapter's ``register(ctx)`` is only invoked during plugin
+    discovery; module-level import alone does not register it.  We call
+    discover + manually invoke the register hook so the resolver sees
+    ``cron_deliver_env_var``.
+    """
+    from gateway.platform_registry import platform_registry
+    if platform_registry.get("google_chat") is not None:
+        return
+    # Discover first so the plugin is loaded at all.
+    try:
+        from hermes_cli.plugins import discover_plugins
+        discover_plugins()
+    except Exception:
+        pass
+    if platform_registry.get("google_chat") is not None:
+        return
+    # Fallback: construct a minimal ctx and call register directly.
+    from plugins.platforms.google_chat.adapter import register as _register
+    class _Ctx:
+        class _M:
+            name = "google_chat-platform"
+        manifest = _M()
+        _manager = type("_Mgr", (), {"_plugin_platform_names": set()})()
+        def register_platform(self, **kwargs):
+            from gateway.platform_registry import PlatformEntry
+            entry = PlatformEntry(source="plugin", **kwargs)
+            platform_registry.register(entry)
+    _register(_Ctx())
+
+
 class TestAuthorizationEmailMatch:
     """`GOOGLE_CHAT_ALLOWED_USERS=email` matches naturally without a bridge.
 
@@ -2649,6 +2682,13 @@ class TestAuthorizationEmailMatch:
     code path. Pinning here so the bridge can never silently come
     back without a test failing.
     """
+
+    @pytest.fixture(autouse=True)
+    def _registered(self):
+        # ``_is_user_authorized`` learns GOOGLE_CHAT_ALLOWED_USERS from the
+        # platform registry. Without this the class only passed when an
+        # earlier test in the file happened to trigger plugin discovery.
+        _ensure_google_chat_registered()
 
     def test_allowlist_matches_when_user_id_is_email(self, monkeypatch):
         """Email allowlist match — the canonical case.
@@ -2737,46 +2777,14 @@ class TestAuthorizationEmailMatch:
 
 
 class TestCronSchedulerRegistry:
-    def _ensure_registered(self):
-        """Force the plugin system to register the Google Chat adapter.
-
-        The adapter's ``register(ctx)`` is only invoked during plugin
-        discovery; module-level import alone does not register it.  We call
-        discover + manually invoke the register hook so the resolver sees
-        ``cron_deliver_env_var``.
-        """
-        from gateway.platform_registry import platform_registry
-        if platform_registry.get("google_chat") is not None:
-            return
-        # Discover first so the plugin is loaded at all.
-        try:
-            from hermes_cli.plugins import discover_plugins
-            discover_plugins()
-        except Exception:
-            pass
-        if platform_registry.get("google_chat") is not None:
-            return
-        # Fallback: construct a minimal ctx and call register directly.
-        from plugins.platforms.google_chat.adapter import register as _register
-        class _Ctx:
-            class _M:
-                name = "google_chat-platform"
-            manifest = _M()
-            _manager = type("_Mgr", (), {"_plugin_platform_names": set()})()
-            def register_platform(self, **kwargs):
-                from gateway.platform_registry import PlatformEntry
-                entry = PlatformEntry(source="plugin", **kwargs)
-                platform_registry.register(entry)
-        _register(_Ctx())
-
     def test_google_chat_is_known_delivery_platform(self):
-        self._ensure_registered()
+        _ensure_google_chat_registered()
         from cron.scheduler import _is_known_delivery_platform
 
         assert _is_known_delivery_platform("google_chat") is True
 
     def test_google_chat_home_env_var_resolves(self):
-        self._ensure_registered()
+        _ensure_google_chat_registered()
         from cron.scheduler import _resolve_home_env_var
 
         assert _resolve_home_env_var("google_chat") == "GOOGLE_CHAT_HOME_CHANNEL"
@@ -2837,6 +2845,31 @@ def _install_fake_google_auth_transport(monkeypatch):
 
 
 class TestGoogleChatStandaloneSend:
+
+    @pytest.fixture(autouse=True)
+    def _google_modules(self):
+        # Tests below patch ``_gc_mod.service_account.Credentials``; that name
+        # is None until the deferred google-* imports have run.
+        _gc_mod._load_google_modules()
+
+    @pytest.mark.asyncio
+    async def test_standalone_send_loads_google_modules_itself(self, monkeypatch):
+        """A process that never built an adapter (cron) must still be able to
+        send: the sender has to trigger the deferred google-* imports rather
+        than report "google-auth not installed"."""
+        monkeypatch.setattr(_gc_mod, "_google_modules_loaded", False)
+        monkeypatch.setattr(_gc_mod, "service_account", None)
+        monkeypatch.setenv("GOOGLE_CHAT_SERVICE_ACCOUNT_JSON", "{not json")
+        _install_fake_google_auth_transport(monkeypatch)
+
+        result = await _gc_mod._standalone_send(
+            PlatformConfig(enabled=True, extra={}),
+            "spaces/AAAA-BBBB",
+            "hello cron",
+        )
+
+        assert "not installed" not in result["error"]
+        assert "inline SA JSON is invalid" in result["error"]
 
     @pytest.mark.asyncio
     async def test_standalone_send_refreshes_token_and_posts_message(

@@ -32,6 +32,30 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 
+# ── Process-wide HERMES_HOME baseline ───────────────────────────────────────
+# The per-test fixture below only covers code that resolves the home *during*
+# a test. Two paths escaped it and wrote into the developer's real
+# ``~/.hermes/logs``:
+#   * import-time captures (``tui_gateway.server._CRASH_LOG``) — test modules
+#     are imported at collection, before any fixture runs;
+#   * ``atexit`` hooks (gateway exit diagnostics) — they fire after the last
+#     test's monkeypatch has been undone.
+# Point HERMES_HOME at a throwaway dir for the whole process, before any test
+# module is imported, so both land in tmp. Registered first so its cleanup
+# runs after every other atexit hook (LIFO).
+def _install_process_hermes_home() -> None:
+    import atexit
+    import shutil
+    import tempfile
+
+    base = tempfile.mkdtemp(prefix="hermes_test_proc_home_")
+    atexit.register(shutil.rmtree, base, ignore_errors=True)
+    os.environ["HERMES_HOME"] = base
+
+
+_install_process_hermes_home()
+
+
 # ── Per-file process isolation ──────────────────────────────────────────────
 # Tests run via ``scripts/run_tests_parallel.py``, which spawns a fresh
 # ``python -m pytest <file>`` subprocess per test file. Cross-file state

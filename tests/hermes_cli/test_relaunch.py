@@ -7,6 +7,14 @@ import pytest
 from hermes_cli import relaunch as relaunch_mod
 
 
+@pytest.fixture(autouse=True)
+def _neutral_process_argv(monkeypatch):
+    """Relaunch inherits flags from ``sys.argv``, which under pytest is
+    pytest's own command line: ``pytest -p no:cacheprovider`` was read as
+    ``hermes -p <profile>`` and injected into every expected argv."""
+    monkeypatch.setattr(sys, "argv", ["hermes"])
+
+
 class TestResolveHermesBin:
     def test_prefers_absolute_argv0_when_executable(self, monkeypatch):
         fake = "/nix/store/abc/bin/hermes"

@@ -3177,6 +3177,12 @@ async def _standalone_send(
         or os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
     )
 
+    # The google-* imports are deferred (see ``_load_google_modules``) and so
+    # far only an adapter instance triggered them. Cron delivery runs this
+    # function in a process that never builds an adapter, where
+    # ``service_account`` was still the None placeholder and every send
+    # reported "google-auth not installed" on a correctly installed host.
+    _load_google_modules()
     if service_account is None:
         return {"error": "Google Chat standalone send: google-auth not installed"}
 
