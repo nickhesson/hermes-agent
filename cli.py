@@ -2590,6 +2590,11 @@ def _replay_output_history() -> None:
         _OUTPUT_HISTORY_REPLAYING = False
 
 
+# Strong references to in-flight ``run_in_terminal`` print tasks scheduled by
+# ``_cprint`` from another thread (see the note where they are added).
+_PENDING_PRINT_TASKS: set = set()
+
+
 def _cprint(text: str):
     """Print ANSI-colored text through prompt_toolkit's native renderer.
 
@@ -2680,7 +2685,12 @@ def _cprint(text: str):
             import inspect as _inspect
             coro = run_in_terminal(lambda: _pt_print(_PT_ANSI(text)))
             if coro is not None and (_inspect.isawaitable(coro) or _inspect.iscoroutine(coro)):
-                _aio.ensure_future(coro)
+                # Hold a strong reference until it finishes: the event loop
+                # only keeps weak references to tasks, so an unreferenced one
+                # can be garbage-collected mid-flight and the line is lost.
+                _task = _aio.ensure_future(coro)
+                _PENDING_PRINT_TASKS.add(_task)
+                _task.add_done_callback(_PENDING_PRINT_TASKS.discard)
             # else: run_in_terminal ran the lambda synchronously; nothing more
             # to do (double-scheduling would print twice).
         except Exception:

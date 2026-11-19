@@ -120,6 +120,57 @@ def test_cprint_bg_thread_schedules_on_app_loop(monkeypatch):
     assert direct_prints == ["💾 Self-improvement review: Skill updated"]
 
 
+def test_cprint_bg_thread_keeps_reference_to_print_task(monkeypatch):
+    """The task wrapping run_in_terminal's awaitable must be strongly held
+    until done — the loop only weak-refs tasks, so an unreferenced one can be
+    collected before it prints."""
+    scheduled = []
+    monkeypatch.setattr(cli, "_pt_print", lambda x: None)
+    monkeypatch.setattr(cli, "_PT_ANSI", lambda t: t)
+    monkeypatch.setattr(cli, "_PENDING_PRINT_TASKS", set())
+
+    class FakeLoop:
+        def is_running(self):
+            return True
+
+        def call_soon_threadsafe(self, cb, *args):
+            scheduled.append(cb)
+
+    class FakeTask:
+        def __init__(self):
+            self.callbacks = []
+
+        def add_done_callback(self, cb):
+            self.callbacks.append(cb)
+
+    task = FakeTask()
+
+    class _Awaitable:
+        def __await__(self):
+            return iter(())
+
+    fake_asyncio = types.ModuleType("asyncio")
+    fake_asyncio.get_event_loop_policy = lambda: SimpleNamespace(
+        get_event_loop=lambda: SimpleNamespace(is_running=lambda: True)
+    )
+    fake_asyncio.ensure_future = lambda coro: task
+    monkeypatch.setitem(sys.modules, "asyncio", fake_asyncio)
+
+    fake_pt_app = types.ModuleType("prompt_toolkit.application")
+    fake_pt_app.get_app_or_none = lambda: SimpleNamespace(_is_running=True, loop=FakeLoop())
+    fake_pt_app.run_in_terminal = lambda func, **kw: _Awaitable()
+    monkeypatch.setitem(sys.modules, "prompt_toolkit.application", fake_pt_app)
+
+    cli._cprint("line")
+    assert len(scheduled) == 1
+    scheduled[0]()
+
+    assert task in cli._PENDING_PRINT_TASKS
+    assert len(task.callbacks) == 1
+    task.callbacks[0](task)  # task finished
+    assert task not in cli._PENDING_PRINT_TASKS
+
+
 def test_cprint_same_thread_as_app_loop_direct_print(monkeypatch):
     """App running on same thread → direct print (no scheduling)."""
     direct_prints = []
