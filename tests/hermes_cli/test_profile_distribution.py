@@ -418,6 +418,22 @@ class TestUpdate:
         with pytest.raises(DistributionError, match="not a distribution"):
             update_distribution("plain")
 
+    def test_update_without_source_names_the_profile_in_the_hint(self, profile_env):
+        """The re-install hint must contain the real profile name.
+
+        The second half of the message was missing its ``f`` prefix, so users
+        were told to run ``... --name {canon} --force`` verbatim.
+        """
+        from hermes_cli.profiles import create_profile, get_profile_dir
+        create_profile(name="nosrc", no_alias=True)
+        (get_profile_dir("nosrc") / MANIFEST_FILENAME).write_text("name: nosrc\n")
+        with pytest.raises(DistributionError) as excinfo:
+            update_distribution("nosrc")
+        message = str(excinfo.value)
+        assert "no recorded source" in message
+        assert "--name nosrc --force" in message
+        assert "{" not in message
+
 
 # ===========================================================================
 # describe_distribution — info subcommand

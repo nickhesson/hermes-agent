@@ -6989,6 +6989,44 @@ class TestValidateProviderCredential:
     def _post(self, key, value):
         return self.client.post("/api/providers/validate", json={"key": key, "value": value})
 
+    @pytest.mark.parametrize("key", ["OPENAI_API_KEY", "OPENAI_BASE_URL"])
+    def test_probe_runs_off_the_event_loop(self, monkeypatch, key):
+        """The probe waits out an 8-10s timeout when the endpoint is down (a
+        stopped local model server). Made inline from the async handler it
+        froze every other dashboard request and the chat websocket."""
+        import asyncio
+
+        seen = {}
+
+        class _Resp:
+            status_code = 200
+            is_success = True
+
+            def json(self):
+                return {"data": []}
+
+        class _Client:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def get(self, *a, **k):
+                try:
+                    asyncio.get_running_loop()
+                    seen["on_loop"] = True
+                except RuntimeError:
+                    seen["on_loop"] = False
+                return _Resp()
+
+        monkeypatch.setattr("httpx.Client", _Client)
+        assert self._post(key, "http://127.0.0.1:9/v1").json()["ok"] is True
+        assert seen == {"on_loop": False}
+
     def test_rejected_key_blocks(self, monkeypatch):
         monkeypatch.setattr("httpx.Client", _fake_httpx_client(status=401))
         data = self._post("OPENROUTER_API_KEY", "sk-bogus").json()

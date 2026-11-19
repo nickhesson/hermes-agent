@@ -1183,7 +1183,11 @@ class WebhookAdapter(BasePlatformAdapter):
             )
 
         try:
-            result = subprocess.run(
+            # Off the event loop: ``gh`` makes a network call and may sit
+            # for the full 30s timeout, during which a blocking run() here
+            # stalled every platform the gateway serves.
+            result = await asyncio.to_thread(
+                subprocess.run,
                 [
                     "gh",
                     "pr",

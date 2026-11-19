@@ -6072,6 +6072,25 @@ def _parse_model_ids(resp: "Any") -> List[str]:
     return ids
 
 
+def _blocking_probe_get(
+    url: str,
+    timeout: float,
+    headers: Optional[dict] = None,
+    params: Optional[dict] = None,
+) -> "Any":
+    """Synchronous GET for the credential probes.
+
+    Always called through ``asyncio.to_thread``: a probe against an
+    unreachable endpoint (a local model server that isn't running is the
+    common case) waits out the full timeout, and doing that on the event loop
+    froze every other dashboard request and the chat websocket with it.
+    """
+    import httpx
+
+    with httpx.Client(timeout=httpx.Timeout(timeout)) as client:
+        return client.get(url, headers=headers, params=params or None)
+
+
 @app.post("/api/providers/validate")
 async def validate_provider_credential(body: EnvVarUpdate, request: Request):
     """Live-probe a provider credential before it's saved.
@@ -6082,7 +6101,6 @@ async def validate_provider_credential(body: EnvVarUpdate, request: Request):
     a warning rather than hard-blocking offline users).
     """
     _require_token(request)
-    import httpx
 
     key = (body.key or "").strip()
     value = (body.value or "").strip()
@@ -6101,8 +6119,7 @@ async def validate_provider_credential(body: EnvVarUpdate, request: Request):
         api_key = (body.api_key or "").strip()
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
         try:
-            with httpx.Client(timeout=httpx.Timeout(8.0)) as client:
-                resp = client.get(url, headers=headers)
+            resp = await asyncio.to_thread(_blocking_probe_get, url, 8.0, headers)
             return {"ok": True, "reachable": True, "message": "", "models": _parse_model_ids(resp)}
         except Exception:
             return {"ok": False, "reachable": False, "message": f"Could not reach {url}."}
@@ -6121,8 +6138,7 @@ async def validate_provider_credential(body: EnvVarUpdate, request: Request):
         params["key"] = value
 
     try:
-        with httpx.Client(timeout=httpx.Timeout(10.0)) as client:
-            resp = client.get(url, headers=headers, params=params)
+        resp = await asyncio.to_thread(_blocking_probe_get, url, 10.0, headers, params)
     except Exception:
         return {"ok": False, "reachable": False, "message": "Could not reach the provider to verify the key."}
 

@@ -336,3 +336,32 @@ class TestGitHubCommentDelivery:
         # Delivery info is retained after send() so interim status messages
         # don't strand the final response (TTL-based cleanup happens on POST).
         assert chat_id in adapter._delivery_info
+
+    @pytest.mark.asyncio
+    async def test_github_comment_runs_gh_off_the_event_loop(self):
+        """``gh pr comment`` can take its whole 30s timeout. Run inline it
+        blocked the gateway's event loop — and every other platform — for
+        that long, so it must execute in a worker thread."""
+        import asyncio
+
+        adapter = _make_adapter({})
+        seen = {}
+
+        def _fake_run(*args, **kwargs):
+            try:
+                asyncio.get_running_loop()
+                seen["on_loop"] = True
+            except RuntimeError:
+                seen["on_loop"] = False
+            result = MagicMock()
+            result.returncode = 0
+            result.stderr = ""
+            return result
+
+        with patch("gateway.platforms.webhook.subprocess.run", side_effect=_fake_run):
+            result = await adapter._deliver_github_comment(
+                "ok", {"deliver_extra": {"repo": "org/repo", "pr_number": "7"}}
+            )
+
+        assert result.success is True
+        assert seen == {"on_loop": False}
