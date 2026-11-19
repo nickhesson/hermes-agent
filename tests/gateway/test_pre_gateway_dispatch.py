@@ -133,6 +133,57 @@ async def test_hook_allow_falls_through_to_auth(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_pairing_code_goes_to_the_addressed_profiles_store(monkeypatch):
+    """An unauthorized DM to a secondary profile's bot must get its pairing
+    code from that profile's store, and be told the profile-scoped command.
+
+    Regression: the code was always generated in the gateway's own store, so
+    ``hermes -p <profile> pairing approve`` could never find it."""
+    _clear_auth_env(monkeypatch)
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda name, **kw: [])
+
+    runner, adapter = _make_runner(Platform.WHATSAPP)
+    profile_store = MagicMock()
+    profile_store.is_approved.return_value = False
+    profile_store._is_rate_limited.return_value = False
+    profile_store.generate_code.return_value = "ABCD1234"
+    runner.pairing_stores = {"coder": profile_store}
+    runner._adapter_for_source = lambda source: adapter
+
+    event = _make_event("hi")
+    event.source.profile = "coder"
+    result = await runner._handle_message(event)
+
+    assert result is None
+    profile_store.generate_code.assert_called_once()
+    runner.pairing_store.generate_code.assert_not_called()
+    sent = adapter.send.await_args.args[1]
+    assert "hermes -p coder pairing approve whatsapp ABCD1234" in sent
+
+
+@pytest.mark.asyncio
+async def test_pairing_reply_for_active_profile_has_no_profile_flag(monkeypatch):
+    """A source stamped with the gateway's ACTIVE profile maps to the gateway's
+    own store object, so the reply keeps the plain ``hermes pairing approve``."""
+    _clear_auth_env(monkeypatch)
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda name, **kw: [])
+
+    runner, adapter = _make_runner(Platform.WHATSAPP)
+    runner.pairing_store.generate_code.return_value = "ABCD1234"
+    runner.pairing_stores = {"main": runner.pairing_store}
+    runner._adapter_for_source = lambda source: adapter
+
+    event = _make_event("hi")
+    event.source.profile = "main"
+    await runner._handle_message(event)
+
+    runner.pairing_store.generate_code.assert_called_once()
+    sent = adapter.send.await_args.args[1]
+    assert "`hermes pairing approve whatsapp ABCD1234`" in sent
+    assert "-p " not in sent
+
+
+@pytest.mark.asyncio
 async def test_hook_exception_does_not_break_dispatch(monkeypatch):
     """A raising plugin hook does not break the gateway."""
     _clear_auth_env(monkeypatch)

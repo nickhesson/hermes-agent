@@ -679,7 +679,10 @@ class PairingStore:
     def _all_platforms(self, suffix: str) -> list:
         """List all platforms that have data files of a given suffix."""
         platforms = []
-        for f in PAIRING_DIR.iterdir():
+        # Enumerate this store's own directory, not the module-level global
+        # one: a per-profile store otherwise lists (and clears) only the
+        # platforms that happen to also have files in the global directory.
+        for f in self._dir.iterdir():
             if f.name.endswith(f"-{suffix}.json"):
                 platform = f.name.replace(f"-{suffix}.json", "")
                 if not platform.startswith("_"):

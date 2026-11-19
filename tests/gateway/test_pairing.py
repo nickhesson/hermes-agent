@@ -830,6 +830,28 @@ class TestProfileScopedStorage:
         assert store._dir == legacy
         assert store.is_approved("weixin", "u1") is True
 
+    def test_profile_store_lists_its_own_platforms(self, tmp_path):
+        """list_approved()/list_pending()/clear_pending() with no platform
+        must enumerate the profile store's own directory.
+
+        Regression: ``_all_platforms`` walked the global PAIRING_DIR, so a
+        platform approved only in a profile was invisible to that profile's
+        unfiltered listing, and its pending codes could not be cleared."""
+        empty_global = tmp_path / "global-pairing"
+        empty_global.mkdir()
+        store = PairingStore(profile="lister")
+        store._approve_user("telegram", "u1", "User One")
+        code = store.generate_code("signal", "u2", "User Two")
+        assert code
+
+        with patch("gateway.pairing.PAIRING_DIR", empty_global):
+            approved = store.list_approved()
+            pending = store.list_pending()
+            assert [e["platform"] for e in approved] == ["telegram"]
+            assert [e["platform"] for e in pending] == ["signal"]
+            assert store.clear_pending() == 1
+            assert store.list_pending() == []
+
     def test_default_profile_store_is_install_root(self):
         """profile="default" is the install root, not profiles/default/."""
         from hermes_constants import get_hermes_home
