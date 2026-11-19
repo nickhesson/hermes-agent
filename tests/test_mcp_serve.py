@@ -1232,6 +1232,56 @@ class TestEventBridgePollE2E:
         assert len(r2["events"]) == 1
         assert r2["events"][0]["content"] == "New reply!"
 
+    def test_poll_sees_wal_only_writes_from_another_connection(self, tmp_path):
+        """A message committed by another open connection must be picked up
+        on the next poll, and an idle poll after that must be skipped.
+
+        Regression: state.db is in WAL mode, so a commit made while the
+        gateway keeps the database open only touches ``state.db-wal``. The
+        gate watched the main file's mtime alone and so never saw it (the
+        older tests here papered over that with ``os.utime``).
+        """
+        import mcp_serve
+        from hermes_state import SessionDB
+
+        # Explicit path: SessionDB()'s default is resolved at import time (the
+        # process-wide throwaway home), not this test's HERMES_HOME, and rows
+        # written there would leak into other tests' routing index.
+        main_file = tmp_path / "state.db"
+        gateway_db = SessionDB(db_path=main_file)   # long-lived writer, like the gateway
+        bridge_db = SessionDB(db_path=main_file)    # the poll loop's own connection
+        try:
+            key = "agent:main:telegram:dm:wal"
+            gateway_db.create_session(
+                "wal-session", "telegram",
+                session_key=key, chat_id="wal", chat_type="dm",
+            )
+            gateway_db.append_message("wal-session", role="user", content="first")
+
+            bridge = mcp_serve.EventBridge()
+            bridge._poll_once(bridge_db)
+            first = bridge.poll_events(after_cursor=0)
+            assert [e["content"] for e in first["events"]] == ["first"]
+
+            before = main_file.stat().st_mtime_ns
+            gateway_db.append_message("wal-session", role="assistant", content="second")
+            # The scenario under test: the commit did not touch the main file.
+            assert main_file.stat().st_mtime_ns == before
+
+            bridge._poll_once(bridge_db)
+            second = bridge.poll_events(after_cursor=first["next_cursor"])
+            assert [e["content"] for e in second["events"]] == ["second"]
+
+            # Nothing new: the next poll must not query the database at all.
+            calls = []
+            real_get = bridge_db.get_messages
+            bridge_db.get_messages = lambda *a, **kw: calls.append(a) or real_get(*a, **kw)
+            bridge._poll_once(bridge_db)
+            assert calls == []
+        finally:
+            bridge_db.close()
+            gateway_db.close()
+
     def test_poll_picks_up_new_conversation_on_db_change(
         self, tmp_path, monkeypatch
     ):
@@ -1282,10 +1332,10 @@ class TestEventBridgePollE2E:
                 }]
 
         bridge = mcp_serve.EventBridge()
-        # Bridge has never seen this db state (mtime differs) and has an
-        # empty cached index — exactly the state after a new conversation's
-        # first write.
-        bridge._state_db_mtime = 0.0
+        # Bridge has never seen this db state (no change token yet) and has
+        # an empty cached index — exactly the state after a new
+        # conversation's first write.
+        assert bridge._state_db_signature is None
         assert bridge._cached_sessions_index == {}
 
         bridge._poll_once(DB())

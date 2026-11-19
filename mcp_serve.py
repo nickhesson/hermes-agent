@@ -140,6 +140,36 @@ def _row_to_index_entry(row: dict) -> dict:
     }
 
 
+def _index_entries_from_rows(rows) -> dict:
+    """Key gateway session rows by ``session_key`` in sessions.json entry shape."""
+    entries = {}
+    for row in rows:
+        key = row.get("session_key")
+        if not key:
+            continue
+        entries[key] = _row_to_index_entry(row)
+    return entries
+
+
+def _state_db_signature(db_file: Path) -> tuple:
+    """Cheap "did state.db change?" token: (mtime_ns, size) of the database
+    file AND its write-ahead log.
+
+    state.db runs in WAL mode, where a commit appends to ``state.db-wal`` and
+    leaves the main file untouched until a checkpoint. Watching only the main
+    file's mtime therefore misses every message written while another process
+    (the gateway) keeps the database open.
+    """
+    parts = []
+    for candidate in (db_file, db_file.with_name(db_file.name + "-wal")):
+        try:
+            st = candidate.stat()
+            parts.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            parts.append(None)
+    return tuple(parts)
+
+
 def _load_sessions_index_from_db() -> dict:
     """Build the routing index from state.db gateway session rows."""
     db = _get_session_db()
@@ -149,14 +179,7 @@ def _load_sessions_index_from_db() -> dict:
         lister = getattr(db, "list_gateway_sessions", None)
         if not callable(lister):
             return {}
-        rows = lister(active_only=True)
-        entries = {}
-        for row in rows:
-            key = row.get("session_key")
-            if not key:
-                continue
-            entries[key] = _row_to_index_entry(row)
-        return entries
+        return _index_entries_from_rows(lister(active_only=True))
     except Exception as e:
         logger.debug("Failed to load gateway sessions from state.db: %s", e)
         return {}
@@ -316,8 +339,9 @@ class EventBridge:
         self._last_poll_timestamps: Dict[str, float] = {}  # session_key -> unix timestamp
         # In-memory approval tracking (populated from events)
         self._pending_approvals: Dict[str, dict] = {}
-        # mtime cache — skip expensive work when state.db hasn't changed
-        self._state_db_mtime: float = 0.0
+        # Change token — skip expensive work when state.db hasn't changed.
+        # None until the first poll, which therefore always runs.
+        self._state_db_signature: Optional[tuple] = None
         self._cached_sessions_index: dict = {}
 
     def start(self):
@@ -442,11 +466,11 @@ class EventBridge:
     def _poll_once(self, db):
         """Check for new messages across all sessions.
 
-        Uses a single mtime check on state.db to skip work when nothing
-        has changed — makes 200ms polling essentially free.  Since #9006
-        the routing index itself lives in state.db (session rows carry
+        Uses one stat of state.db and its WAL to skip work when nothing has
+        changed — makes 200ms polling essentially free.  Since #9006 the
+        routing index itself lives in state.db (session rows carry
         session_key/origin metadata), so a new conversation and its first
-        message land in the SAME file and one mtime check covers both —
+        message land in the SAME database and one check covers both —
         eliminating the old dual-file (sessions.json + state.db) race that
         could drop brand-new conversations (#8925).
         """
@@ -456,21 +480,44 @@ class EventBridge:
         except ImportError:
             db_file = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")) / "state.db"
 
-        try:
-            db_mtime = db_file.stat().st_mtime if db_file.exists() else 0.0
-        except OSError:
-            db_mtime = 0.0
-
-        if db_mtime == self._state_db_mtime:
+        signature = _state_db_signature(db_file)
+        if signature == self._state_db_signature:
             return  # Nothing changed since last poll — skip entirely
 
-        self._state_db_mtime = db_mtime
+        self._state_db_signature = signature
         # Refresh the routing index from state.db on every change tick —
-        # it's a single indexed query and it can never lag the messages
-        # table (both live in the same database file).
-        self._cached_sessions_index = _load_sessions_index()
-        entries = self._cached_sessions_index
+        # it can never lag the messages table (both live in the same
+        # database). Read it through the poll loop's own long-lived
+        # connection: opening a second SessionDB here checkpoints the WAL on
+        # close, which changes the very files the gate above watches.
+        entries = None
+        own_connection = False
+        lister = getattr(db, "list_gateway_sessions", None)
+        if callable(lister):
+            try:
+                entries = (
+                    _index_entries_from_rows(lister(active_only=True))
+                    or _load_sessions_index_from_json()
+                )
+                own_connection = True
+            except Exception as e:
+                logger.debug("EventBridge: index read on poll connection failed: %s", e)
+        if entries is None:
+            entries = _load_sessions_index()
+        self._cached_sessions_index = entries
 
+        try:
+            self._emit_new_messages(db, entries)
+        finally:
+            if not own_connection:
+                # The fallback loader opened (and closed) its own SessionDB,
+                # touching the watched files itself; re-read the token so the
+                # next poll doesn't mistake our own access for new activity.
+                self._state_db_signature = _state_db_signature(db_file)
+
+    def _emit_new_messages(self, db, entries: dict) -> None:
+        """Queue a message event for every message newer than the last one
+        seen in each session of *entries*."""
         for session_key, entry in entries.items():
             session_id = entry.get("session_id", "")
             if not session_id:
