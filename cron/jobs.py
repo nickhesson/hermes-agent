@@ -403,6 +403,40 @@ def parse_duration(s: str) -> int:
     return value * multipliers[unit]
 
 
+_CRON_ALIASES = frozenset(
+    {"@hourly", "@daily", "@midnight", "@weekly", "@monthly", "@yearly", "@annually"}
+)
+_CRON_MONTH_NAMES = frozenset(
+    {"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"}
+)
+_CRON_WEEKDAY_NAMES = frozenset({"sun", "mon", "tue", "wed", "thu", "fri", "sat"})
+
+
+def _looks_like_cron_field(index: int, field: str) -> bool:
+    """Whether *field* could be cron field number *index* (0 = minute).
+
+    Only decides if the string should be handed to croniter for real
+    validation. Besides digits and ``* - , /`` it accepts what croniter
+    accepts: month names (``JAN``) in the month field, weekday names
+    (``MON-FRI``) and ``#`` (``1#2`` = second Monday) in the weekday field,
+    and ``L`` (last) in the day and weekday fields. Without this, a
+    schedule like ``0 9 * * MON-FRI`` was rejected as "not a schedule" — or,
+    for ``TUE``/``SAT``, misreported as an invalid timestamp.
+    """
+    if re.match(r'^[\d\*\-,/]+$', field):
+        return True
+    names = {3: _CRON_MONTH_NAMES, 4: _CRON_WEEKDAY_NAMES}.get(index, frozenset())
+    extra = {2: "lL", 4: "lL#"}.get(index, "")
+    for token in re.split(r'[\-,/]', field):
+        if not token:
+            return False
+        if token.lower() in names:
+            continue
+        if not all(ch.isdigit() or ch == "*" or ch in extra for ch in token):
+            return False
+    return True
+
+
 def parse_schedule(schedule: str) -> Dict[str, Any]:
     """
     Parse schedule string into structured format.
@@ -419,6 +453,8 @@ def parse_schedule(schedule: str) -> Dict[str, Any]:
         "every 30m"        → recurring every 30 minutes
         "every 2h"         → recurring every 2 hours
         "0 9 * * *"        → cron expression
+        "0 9 * * MON-FRI"  → cron expression with weekday names
+        "@daily"           → cron alias
         "2026-02-03T14:00" → once at timestamp
     """
     schedule = schedule.strip()
@@ -429,6 +465,12 @@ def parse_schedule(schedule: str) -> Dict[str, Any]:
     if schedule_lower.startswith("every "):
         duration_str = schedule[6:].strip()
         minutes = parse_duration(duration_str)
+        if minutes < 1:
+            # A zero interval makes next_run == last_run, so the job is due
+            # again on every scheduler tick, forever.
+            raise ValueError(
+                f"Invalid interval '{original}': the interval must be at least 1 minute"
+            )
         return {
             "kind": "interval",
             "minutes": minutes,
@@ -438,8 +480,8 @@ def parse_schedule(schedule: str) -> Dict[str, Any]:
     # Check for cron expression (5 or 6 space-separated fields)
     # Cron fields: minute hour day month weekday [year]
     parts = schedule.split()
-    if len(parts) >= 5 and all(
-        re.match(r'^[\d\*\-,/]+$', p) for p in parts[:5]
+    if schedule_lower in _CRON_ALIASES or (
+        len(parts) >= 5 and all(_looks_like_cron_field(i, p) for i, p in enumerate(parts[:5]))
     ):
         if not HAS_CRONITER:
             raise ValueError("Cron expressions require 'croniter' package. Install with: pip install croniter")
@@ -632,6 +674,11 @@ def compute_next_run(schedule: Dict[str, Any], last_run_at: Optional[str] = None
         minutes = schedule.get("minutes")
         if minutes is None:
             return None
+        # parse_schedule rejects sub-minute intervals, but a job stored before
+        # that check (or hand-edited) may still carry 0: clamp so it cannot
+        # come due again on every tick.
+        if isinstance(minutes, (int, float)) and minutes < 1:
+            minutes = 1
         if last_run_at:
             try:
                 last = _ensure_aware(datetime.fromisoformat(last_run_at))

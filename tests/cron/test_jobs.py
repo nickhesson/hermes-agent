@@ -97,6 +97,40 @@ class TestParseSchedule:
         assert result["kind"] == "cron"
         assert result["expr"] == "0 9 * * *"
 
+    @pytest.mark.parametrize(
+        "expr",
+        [
+            "0 9 * * MON-FRI",
+            "0 9 * * tue",       # contains "t" — used to be misread as a timestamp
+            "0 9 * * SAT,SUN",
+            "0 9 1 JAN *",
+            "0 9 * * 1#2",       # second Monday
+            "0 9 L * *",         # last day of month
+            "@daily",
+        ],
+    )
+    def test_cron_names_and_aliases_are_accepted(self, expr):
+        """Weekday/month names and @aliases are valid cron that croniter
+        understands; the pre-check must not reject them before it gets a say."""
+        pytest.importorskip("croniter")
+        result = parse_schedule(expr)
+        assert result["kind"] == "cron"
+        assert result["expr"] == expr
+        assert compute_next_run(result) is not None
+
+    @pytest.mark.parametrize(
+        "bad", ["0 9 * * FOO", "0 MON * * *", "tue wed thu fri sat"]
+    )
+    def test_names_in_wrong_cron_field_still_rejected(self, bad):
+        with pytest.raises(ValueError):
+            parse_schedule(bad)
+
+    @pytest.mark.parametrize("bad", ["every 0m", "every 0h", "Every 0 days"])
+    def test_zero_interval_is_rejected(self, bad):
+        """A zero interval is due again on every tick — refuse it up front."""
+        with pytest.raises(ValueError, match="at least 1 minute"):
+            parse_schedule(bad)
+
     def test_iso_timestamp(self):
         result = parse_schedule("2030-01-15T14:00:00")
         assert result["kind"] == "once"
@@ -168,6 +202,13 @@ class TestNaiveScheduleTimezoneDivergence:
 # =========================================================================
 
 class TestComputeNextRun:
+    def test_stored_zero_interval_still_advances(self):
+        """A stored ``minutes: 0`` interval must not yield next_run == last_run
+        (which would make the job due on every tick)."""
+        last = "2026-03-18T04:00:00+00:00"
+        nxt = compute_next_run({"kind": "interval", "minutes": 0}, last)
+        assert datetime.fromisoformat(nxt) - datetime.fromisoformat(last) == timedelta(minutes=1)
+
     def test_once_future_returns_time(self):
         future = (datetime.now() + timedelta(hours=1)).isoformat()
         schedule = {"kind": "once", "run_at": future}
