@@ -33,7 +33,12 @@ from gateway.whatsapp_identity import (
     expand_whatsapp_aliases,
     normalize_whatsapp_identifier,
 )
-from hermes_constants import get_hermes_dir, get_hermes_home
+from hermes_constants import (
+    _legacy_path_has_content,
+    get_default_hermes_root,
+    get_hermes_dir,
+    get_hermes_home,
+)
 from utils import atomic_replace
 
 logger = logging.getLogger(__name__)
@@ -197,13 +202,34 @@ def _merge_pairing_dir(active_dir: Path, alternate_dir: Path) -> None:
             _secure_write(dest, json.dumps(merged, indent=2, ensure_ascii=False))
 
 
-def _migrate_split_pairing_dirs() -> None:
-    home = get_hermes_home()
+def _migrate_split_pairing_dirs(
+    home: Optional[Path] = None, active: Optional[Path] = None
+) -> None:
+    home = home if home is not None else get_hermes_home()
     old_dir = home / "pairing"
     new_dir = home / "platforms" / "pairing"
-    active = PAIRING_DIR
+    active = active if active is not None else PAIRING_DIR
     alternate = new_dir if active.resolve() == old_dir.resolve() else old_dir
     _merge_pairing_dir(active, alternate)
+
+
+def _profile_pairing_dir(profile: str) -> tuple[Path, Path]:
+    """Return ``(profile_home, pairing_dir)`` for a named profile.
+
+    This must be the directory that profile's own ``hermes -p <name> pairing
+    approve`` writes to, i.e. what ``get_hermes_dir("platforms/pairing",
+    "pairing")`` resolves to when HERMES_HOME is the profile's home —
+    otherwise a multiplexing gateway consults a whitelist no operator command
+    can ever populate. Resolved from the install root rather than the
+    gateway's own HERMES_HOME so it is correct whichever profile the gateway
+    itself runs as.
+    """
+    root = get_default_hermes_root()
+    profile_home = root if profile == "default" else root / "profiles" / profile
+    legacy = profile_home / "pairing"
+    if _legacy_path_has_content(legacy):
+        return profile_home, legacy
+    return profile_home, profile_home / "platforms" / "pairing"
 
 
 def _secure_write(path: Path, data: str) -> None:
@@ -241,27 +267,27 @@ class PairingStore:
       - {platform}-approved.json  : approved (paired) users
       - _rate_limits.json         : rate limit tracking
 
-    When constructed with ``profile="<name>"``, storage lives under
-    ``<HERMES_HOME>/profiles/<name>/pairing/`` (per-profile, used by
-    multiplexing gateways so each profile has its own whitelist).
-    Without a profile, storage is the global ``<HERMES_HOME>/pairing/``
-    directory (backward-compat for the ``hermes pairing`` CLI).
+    When constructed with ``profile="<name>"``, storage is that profile's
+    own pairing directory (``<root>/profiles/<name>/platforms/pairing/``, or
+    its legacy ``pairing/`` when populated) — the same one the profile's
+    ``hermes pairing`` CLI uses, so a multiplexing gateway and profile-scoped
+    approvals share one whitelist. Without a profile, storage is the
+    directory for the current HERMES_HOME.
     """
 
     def __init__(self, profile: Optional[str] = None):
-        # Resolve storage directory lazily — tests use a temp HERMES_HOME
-        # and PairingStore may be constructed before the env is set.
         if profile:
-            from hermes_constants import get_hermes_home
-            self._dir = get_hermes_home() / "profiles" / profile / "pairing"
+            profile_home, self._dir = _profile_pairing_dir(profile)
         else:
+            profile_home = None
             self._dir = PAIRING_DIR
         self._dir.mkdir(parents=True, exist_ok=True)
-        if not profile:
-            # Heal installs whose global pairing data ended up split across
-            # the legacy and new directories (per-profile stores never had
-            # the legacy/new split).
+        # Heal installs whose pairing data ended up split across the legacy
+        # and new directories, so an upgrade cannot orphan approvals.
+        if profile_home is None:
             _migrate_split_pairing_dirs()
+        else:
+            _migrate_split_pairing_dirs(home=profile_home, active=self._dir)
         # Protects all read-modify-write cycles. The gateway runs multiple
         # platform adapters concurrently in threads sharing one PairingStore.
         self._lock = threading.RLock()

@@ -69,3 +69,37 @@ class TestPostSetupGate:
         from hermes_cli import tools_config
 
         assert "cua_driver" in tools_config._POST_SETUP_INSTALLED
+
+
+class TestPostSetupInstallTimeout:
+    """A pip-install timeout in a post-setup hook prints guidance.
+
+    Regression: ``_run_post_setup`` had ``import subprocess`` inside some
+    branches, which made ``subprocess`` a function-local name. Branches without
+    their own import (kittentts, piper, ddgs) then hit UnboundLocalError while
+    evaluating ``except subprocess.TimeoutExpired`` — the timeout it was meant
+    to handle became a crash.
+    """
+
+    def test_ddgs_install_timeout_is_reported(self, monkeypatch, capsys):
+        import builtins
+        import subprocess
+
+        from hermes_cli import tools_config
+
+        real_import = builtins.__import__
+
+        def _no_ddgs(name, *args, **kwargs):
+            if name == "ddgs":
+                raise ImportError("ddgs not installed")
+            return real_import(name, *args, **kwargs)
+
+        def _timeout(args, timeout=None, **kwargs):
+            raise subprocess.TimeoutExpired(cmd="pip", timeout=timeout or 300)
+
+        monkeypatch.setattr(builtins, "__import__", _no_ddgs)
+        monkeypatch.setattr(tools_config, "_pip_install", _timeout)
+
+        tools_config._run_post_setup("ddgs")
+
+        assert "timed out" in capsys.readouterr().out

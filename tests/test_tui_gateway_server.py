@@ -3732,7 +3732,12 @@ def test_config_set_model_explicit_provider_skips_broken_default_init(monkeypatc
         assert resp["result"]["value"] == "claude-sonnet-4-6"
         assert seen["build"] == 0
         assert seen["wait"] == 0
-        assert seen["requested"] == [("anthropic", "claude-sonnet-4.6")]
+        # A background thread left by an earlier test can also call the
+        # patched resolver (seen as ("custom", None)), so don't require an
+        # exact list — require the explicit provider was resolved and the
+        # broken default (requested=None) never was.
+        assert ("anthropic", "claude-sonnet-4.6") in seen["requested"]
+        assert all(requested is not None for requested, _ in seen["requested"])
         assert session["model_override"]["provider"] == "anthropic"
         assert session["model_override"]["model"] == "claude-sonnet-4-6"
     finally:
@@ -7105,13 +7110,18 @@ def test_browser_manage_connect_default_local_retries_after_launch(monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlopen", _opener)
     with patch.dict(sys.modules, {"tools.browser_tool": fake}):
+        # The handler calls launch_chrome_debug(). This test used to patch the
+        # older try_launch_chrome_debug wrapper, which the handler no longer
+        # uses, so every run launched a real, detached Chrome on port 9222.
         with patch(
-            "hermes_cli.browser_connect.try_launch_chrome_debug", return_value=True
-        ):
+            "hermes_cli.browser_connect.launch_chrome_debug",
+            return_value=ChromeDebugLaunch(launched=True),
+        ) as launch:
             resp = server.handle_request(
                 {"id": "1", "method": "browser.manage", "params": {"action": "connect"}}
             )
 
+    launch.assert_called_once()
     assert resp["result"]["connected"] is True
     assert resp["result"]["url"] == "http://127.0.0.1:9222"
     assert resp["result"]["messages"] == [

@@ -1587,7 +1587,11 @@ def delete_profile(name: str, yes: bool = False) -> Path:
                         pass
                 func(path)
             else:
-                raise
+                # Re-raise the exception we were handed. A bare ``raise``
+                # only works while rmtree happens to call us from inside its
+                # own ``except`` block; otherwise it becomes a RuntimeError
+                # that skips _rmtree_with_retry's OSError retry.
+                raise exc
 
         _rmtree_with_retry(profile_dir, _make_writable)
         print(f"✓ Removed {profile_dir}")

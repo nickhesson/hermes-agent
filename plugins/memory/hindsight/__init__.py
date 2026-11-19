@@ -1221,7 +1221,6 @@ class HindsightMemoryProvider(MemoryProvider):
                                installed, _MIN_CLIENT_VERSION)
                 import shutil
                 import subprocess
-                import sys
                 uv_path = shutil.which("uv")
                 if uv_path:
                     try:

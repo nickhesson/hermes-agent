@@ -879,6 +879,19 @@ def _live_system_guard(request, monkeypatch):
                 "Mark with @pytest.mark.live_system_guard_bypass if "
                 "intentional."
             )
+        # Block launching a real browser with a DevTools port. The launch is
+        # detached (start_new_session), so nothing reaps it: a test that
+        # reached launch_chrome_debug() unmocked left a Chrome listening on
+        # 127.0.0.1:9222 running for days after every suite run.
+        if "--remote-debugging-port" in _cmd_to_string(cmd):
+            raise RuntimeError(
+                f"tests/conftest.py live-system guard: blocked "
+                f"subprocess.{name}({cmd!r}) — would launch a real browser "
+                "with remote debugging enabled and leave it running. Mock "
+                "hermes_cli.browser_connect.launch_chrome_debug (or "
+                "subprocess.Popen) in the test, or mark with "
+                "@pytest.mark.live_system_guard_bypass."
+            )
         # Block any subprocess that would run `hermes update` (or the
         # equivalent `python -m hermes_cli.main update`).  These commands
         # run `git fetch origin + git pull` against the REAL checkout,

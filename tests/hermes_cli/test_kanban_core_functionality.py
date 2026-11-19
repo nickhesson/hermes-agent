@@ -3566,6 +3566,46 @@ def test_config_default_dispatch_in_gateway_is_true():
     )
 
 
+def test_config_default_keeps_auto_subscribe_on_create():
+    """``kanban.auto_subscribe_on_create`` must be present in DEFAULT_CONFIG.
+
+    Regression: DEFAULT_CONFIG held two ``"kanban"`` literals; the later one
+    replaced the earlier, dropping this key from the defaults."""
+    from hermes_cli.config import DEFAULT_CONFIG
+    assert DEFAULT_CONFIG["kanban"].get("auto_subscribe_on_create") is True
+
+
+def test_config_default_has_no_duplicate_keys():
+    """No dict literal inside DEFAULT_CONFIG may repeat a key — Python keeps
+    only the last one, silently discarding the earlier section's defaults."""
+    import ast
+    import hermes_cli.config as config_mod
+
+    tree = ast.parse(Path(config_mod.__file__).read_text(encoding="utf-8"))
+    root = None
+    for node in tree.body:
+        targets = []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        if any(isinstance(t, ast.Name) and t.id == "DEFAULT_CONFIG" for t in targets):
+            root = node.value
+    assert isinstance(root, ast.Dict), "DEFAULT_CONFIG dict literal not found"
+
+    duplicates = []
+    for node in ast.walk(root):
+        if not isinstance(node, ast.Dict):
+            continue
+        seen = set()
+        for key in node.keys:
+            if isinstance(key, ast.Constant):
+                if key.value in seen:
+                    duplicates.append(f"{key.value!r} (line {key.lineno})")
+                seen.add(key.value)
+    assert not duplicates, f"duplicate keys in DEFAULT_CONFIG: {duplicates}"
+
+
 def test_check_dispatcher_presence_silent_when_gateway_running(monkeypatch):
     from hermes_cli import kanban as kb_cli
     monkeypatch.setattr("gateway.status.get_running_pid", lambda: 12345)

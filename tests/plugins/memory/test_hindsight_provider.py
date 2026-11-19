@@ -36,6 +36,20 @@ from plugins.memory.hindsight import (
 
 
 @pytest.fixture(autouse=True)
+def _fresh_append_capability_cache():
+    """The "does this API support update_mode=append" probe is cached at module
+    level per URL. A test that seeds it left every later test on the same URL
+    in append mode, so document-id assertions passed or failed by run order."""
+    from plugins.memory.hindsight import _append_capability_cache, _append_capability_lock
+
+    with _append_capability_lock:
+        _append_capability_cache.clear()
+    yield
+    with _append_capability_lock:
+        _append_capability_cache.clear()
+
+
+@pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     """Ensure no stale env vars leak between tests."""
     for key in (
@@ -1819,3 +1833,24 @@ def test_save_config_sets_owner_only_permissions(tmp_path):
     assert config_file.exists()
     mode = stat.S_IMODE(config_file.stat().st_mode)
     assert mode == 0o600, f"Expected 0o600 (owner-only), got {oct(mode)}"
+
+
+def test_local_embedded_as_root_warns_on_stderr(tmp_path, monkeypatch, capsys):
+    """Running local_embedded as root disables the daemon *and tells the user*.
+
+    Regression: ``initialize`` had an ``import sys`` inside the client-upgrade
+    branch, which made ``sys`` a function-local name. On the usual path (no
+    upgrade needed) it was unbound, the stderr print raised NameError inside a
+    bare ``except Exception: pass``, and the warning never reached the terminal.
+    """
+    import plugins.memory.hindsight as hindsight_mod
+
+    monkeypatch.setattr(hindsight_mod.os, "geteuid", lambda: 0, raising=False)
+    # The embedded runtime is an optional dependency; pretend it is importable
+    # so initialize() reaches the root guard.
+    monkeypatch.setattr(hindsight_mod, "_check_local_runtime", lambda: (True, ""))
+
+    provider = _provider_for_mode(tmp_path, monkeypatch, "local_embedded")
+
+    assert provider._mode == "disabled"
+    assert "cannot run as root" in capsys.readouterr().err

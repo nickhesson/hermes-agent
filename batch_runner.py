@@ -1220,12 +1220,18 @@ def main(
     """
     # Handle list distributions
     if list_distributions:
-        from toolset_distributions import print_distribution_info
+        # The ``list_distributions`` flag shadows the module-level function of
+        # the same name, so re-import it under another name; calling the bool
+        # made ``--list_distributions`` die with TypeError.
+        from toolset_distributions import (
+            list_distributions as _list_all_distributions,
+            print_distribution_info,
+        )
 
         print("📊 Available Toolset Distributions")
         print("=" * 70)
 
-        all_dists = list_distributions()
+        all_dists = _list_all_distributions()
         for dist_name in sorted(all_dists.keys()):
             print_distribution_info(dist_name)
         

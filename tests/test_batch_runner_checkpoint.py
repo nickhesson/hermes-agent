@@ -248,3 +248,21 @@ class TestFinalCheckpointNoDuplicates:
             buggy.extend(br.get("completed_prompts", []))
         # Every index appears twice
         assert len(buggy) == 2 * len(set(buggy))
+
+
+def test_list_distributions_flag_lists_instead_of_crashing(capsys):
+    """``--list_distributions`` must print the distributions and return.
+
+    Regression: the boolean flag shadows the imported ``list_distributions``
+    function, and main() called the flag itself — TypeError: 'bool' object is
+    not callable.
+    """
+    import batch_runner
+    from toolset_distributions import list_distributions
+
+    batch_runner.main(list_distributions=True)
+
+    out = capsys.readouterr().out
+    assert "Available Toolset Distributions" in out
+    for name in list_distributions():
+        assert name in out

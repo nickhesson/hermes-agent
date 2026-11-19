@@ -768,8 +768,8 @@ class TestUnreadablePairingFile:
 
 class TestProfileScopedStorage:
     """PairingStore(profile="<name>") should isolate per-profile whitelists
-    under <HERMES_HOME>/profiles/<name>/pairing/ so a multiplexing gateway
-    can keep each profile's allowlist separate.
+    in each profile's own home so a multiplexing gateway can keep each
+    profile's allowlist separate.
     """
 
     def test_default_store_uses_global_dir(self, tmp_path, monkeypatch):
@@ -786,18 +786,56 @@ class TestProfileScopedStorage:
         assert store._dir == tmp_path
         assert store._approved_path("weixin") == tmp_path / "weixin-approved.json"
 
-    def test_profile_store_uses_profiles_subdir(self, tmp_path, monkeypatch):
-        """PairingStore(profile="yangyang") puts files under
-        <HERMES_HOME>/profiles/yangyang/pairing/."""
+    def test_profile_store_uses_profile_home(self):
+        """PairingStore(profile="yangyang") lives in that profile's own home,
+        in the directory the profile's ``hermes pairing`` CLI resolves."""
         from hermes_constants import get_hermes_home
-        monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
+
+        root = get_hermes_home()
         store = PairingStore(profile="yangyang")
         assert store.profile == "yangyang"
-        expected = tmp_path / "profiles" / "yangyang" / "pairing"
+        expected = root / "profiles" / "yangyang" / "platforms" / "pairing"
         assert store._dir == expected
         assert store._approved_path("weixin") == expected / "weixin-approved.json"
         # Auto-creates the directory
         assert expected.is_dir()
+
+    def test_profile_store_matches_profile_cli_dir(self, monkeypatch):
+        """The gateway-side per-profile store and ``hermes -p <name> pairing``
+        (which runs with HERMES_HOME=<root>/profiles/<name>) must resolve to
+        the same directory, or CLI approvals never reach the gateway."""
+        from hermes_constants import get_hermes_dir, get_hermes_home
+
+        root = get_hermes_home()
+        gateway_side = PairingStore(profile="coder")._dir
+
+        monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "coder"))
+        cli_side = get_hermes_dir("platforms/pairing", "pairing")
+
+        assert gateway_side == cli_side
+
+    def test_profile_store_honours_populated_legacy_dir(self):
+        """A profile that already has approvals in the legacy ``pairing/``
+        dir (the only location older builds wrote) keeps using it."""
+        from hermes_constants import get_hermes_home
+
+        legacy = get_hermes_home() / "profiles" / "old" / "pairing"
+        legacy.mkdir(parents=True)
+        (legacy / "weixin-approved.json").write_text(
+            json.dumps({"u1": {"user_name": "U"}}), encoding="utf-8"
+        )
+
+        store = PairingStore(profile="old")
+
+        assert store._dir == legacy
+        assert store.is_approved("weixin", "u1") is True
+
+    def test_default_profile_store_is_install_root(self):
+        """profile="default" is the install root, not profiles/default/."""
+        from hermes_constants import get_hermes_home
+
+        store = PairingStore(profile="default")
+        assert store._dir == get_hermes_home() / "platforms" / "pairing"
 
     def test_profile_approval_does_not_leak_to_global(self, tmp_path, monkeypatch):
         """Approving in a profile-scoped store must not appear in the global
@@ -830,8 +868,9 @@ class TestProfileScopedStorage:
 
         assert global_store._rate_limit_path() == tmp_path / "_rate_limits.json"
         assert profile_store._rate_limit_path() == (
-            tmp_path / "profiles" / "yangyang" / "pairing" / "_rate_limits.json"
+            profile_store._dir / "_rate_limits.json"
         )
+        assert profile_store._dir != global_store._dir
 
     def test_pairing_store_for_helper_routes_by_profile(self, tmp_path, monkeypatch):
         """_pairing_store_for(source) on a gateway-like object picks the
@@ -869,3 +908,58 @@ class TestProfileScopedStorage:
         s_unknown = SessionSource(platform=Platform.WEIXIN, chat_id="c", profile="ghost")
         assert g._pairing_store_for(s_unknown) is g.pairing_store
 
+    @pytest.mark.asyncio
+    async def test_gateway_registers_per_profile_stores(self, monkeypatch):
+        """A multiplexing gateway must end startup with a pairing store per
+        served profile and with the served profiles recorded.
+
+        Regression: this block used ``PairingStore`` without importing it. The
+        NameError was swallowed at debug level, so secondary profiles were
+        silently authorized against the active profile's whitelist and
+        ``served_profiles`` was never written.
+        """
+        from types import SimpleNamespace
+
+        import gateway.status as gateway_status
+        import hermes_cli.profiles as profiles_mod
+        from gateway.run import GatewayRunner
+
+        runner = object.__new__(GatewayRunner)
+        runner.config = SimpleNamespace(multiplex_profiles=True)
+        runner.adapters = {}
+        runner._profile_adapters = {}
+        runner.pairing_store = PairingStore()
+        runner.pairing_stores = {}
+
+        monkeypatch.setattr(profiles_mod, "get_active_profile_name", lambda: "default")
+        monkeypatch.setattr(
+            profiles_mod,
+            "profiles_to_serve",
+            lambda multiplex=False: [("default", None), ("coder", None)],
+        )
+
+        async def _fake_start(profile_name, profile_home, claimed):
+            runner._profile_adapters[profile_name] = {}
+            return 1
+
+        runner._start_one_profile_adapters = _fake_start
+        recorded = {}
+        monkeypatch.setattr(
+            gateway_status,
+            "write_runtime_status",
+            lambda **kw: recorded.update(kw),
+        )
+
+        assert await runner._start_secondary_profile_adapters() == 1
+
+        assert recorded == {"served_profiles": ["default", "coder"]}
+        # Active profile keeps the gateway's own store; the secondary profile
+        # gets an isolated one.
+        assert runner.pairing_stores["default"] is runner.pairing_store
+        coder = runner.pairing_stores["coder"]
+        assert coder.profile == "coder"
+        assert coder._dir != runner.pairing_store._dir
+
+        coder._approve_user("weixin", "coder_user", "C")
+        assert coder.is_approved("weixin", "coder_user") is True
+        assert runner.pairing_store.is_approved("weixin", "coder_user") is False
