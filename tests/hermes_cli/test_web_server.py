@@ -2419,6 +2419,35 @@ class TestWebServerEndpoints:
                 continue
             assert member.value in platforms, f"Missing gateway platform {member.value} from /api/messaging/platforms"
 
+    def test_messaging_catalog_keeps_plugin_metadata_for_enum_members(self):
+        """A plugin platform that is also a Platform pseudo-member keeps its
+        registry metadata.
+
+        Bundled plugin platforms become enum pseudo-members once loaded. The
+        catalog used to build those cards from the enum alone, dropping the
+        plugin's required env (so an unconfigured platform had nothing
+        "missing") — and only from the second request on, since the first
+        one ran before plugin discovery.
+        """
+        from gateway.config import Platform
+        from gateway.platform_registry import platform_registry
+        import hermes_cli.web_server as ws
+
+        catalog = {entry["id"]: entry for entry in ws._messaging_platform_catalog()}
+        checked = 0
+        for plugin_entry in platform_registry.plugin_entries():
+            if not plugin_entry.required_env:
+                continue
+            if plugin_entry.name not in {m.value for m in Platform.__members__.values()}:
+                continue
+            if "required_env" in ws._PLATFORM_OVERRIDES.get(plugin_entry.name, {}):
+                continue
+            assert catalog[plugin_entry.name]["required_env"] == tuple(
+                plugin_entry.required_env
+            ), plugin_entry.name
+            checked += 1
+        assert checked, "expected at least one bundled plugin platform with required env"
+
     def test_messaging_catalog_includes_plugin_platforms(self, monkeypatch):
         """Plugin-registered adapters appear in the catalog without per-platform code."""
         from gateway.platform_registry import PlatformEntry, platform_registry

@@ -12,6 +12,28 @@ Currently:
   Windows path that works.
 """
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _plugins_discovered_on_real_platform():
+    """Load platform plugins before any test fakes ``sys.platform``.
+
+    Discovery runs once per process. When a Windows test happened to run
+    first, the plugins were imported under the fake ``win32`` and some
+    (telegram) never registered, so the picker looked over-filtered.
+
+    Discovery alone only records *deferred* loaders for most adapters; the
+    plugin modules are imported when the registry is first enumerated. That
+    import also has to happen on the real platform — under the fake ``win32``
+    the stdlib ``ssl`` reaches for Windows-only ``enum_certificates`` and the
+    adapters fail to load (and a failed deferred load is not retried).
+    """
+    from gateway.platform_registry import platform_registry
+    from hermes_cli.plugins import discover_plugins
+
+    discover_plugins()
+    platform_registry.all_entries()
 
 
 class TestMatrixHiddenOnWindows:

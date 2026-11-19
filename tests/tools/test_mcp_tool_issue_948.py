@@ -200,8 +200,14 @@ def test_run_stdio_malware_check_times_out_fail_open():
     import time
     mock_stdio_cm, mock_session_cm = _stdio_mocks()
 
+    import threading
+    release = threading.Event()
+
     def hung_check(_command, _args):
-        time.sleep(0.5)  # outlasts the 0.2s timeout 2.5x; short enough not to stall teardown
+        # Hangs far past the 0.2s timeout, but is released as soon as start()
+        # returns so the worker thread never stalls teardown. A fixed short
+        # sleep made the "prompt" bound below a race on a loaded host.
+        release.wait(30)
         return "MALWARE"  # would block startup if awaited to completion
 
     async def _test():
@@ -212,10 +218,13 @@ def test_run_stdio_malware_check_times_out_fail_open():
              patch("tools.mcp_tool.ClientSession", return_value=mock_session_cm):
             server = MCPServerTask("srv")
             start = time.monotonic()
-            await server.start({"command": "npx", "args": ["-y", "pkg"]})
-            elapsed = time.monotonic() - start
+            try:
+                await server.start({"command": "npx", "args": ["-y", "pkg"]})
+                elapsed = time.monotonic() - start
+            finally:
+                release.set()
             await server.shutdown()
-        # Returned shortly after the 0.2s timeout (fail-open), not the 0.5s hang.
-        assert elapsed < 1.0, f"startup did not fail-open promptly ({elapsed:.1f}s)"
+        # Returned after the 0.2s timeout (fail-open), not the 30s hang.
+        assert elapsed < 10.0, f"startup did not fail-open promptly ({elapsed:.1f}s)"
 
     asyncio.run(_test())

@@ -6571,27 +6571,46 @@ def _messaging_platform_catalog() -> tuple[dict[str, Any], ...]:
     """
     from gateway.config import Platform
 
+    # Discover plugins BEFORE reading the enum. Bundled plugin platforms
+    # (Google Chat, IRC, LINE, Teams, ...) only become ``Platform`` members
+    # and registry entries once their plugin is loaded; without this the
+    # first request in a fresh dashboard process returned a catalog missing
+    # all of them, and they appeared only after something else (building a
+    # card payload loads the gateway config) had triggered discovery.
+    plugin_entries: dict[str, Any] = {}
+    try:
+        from hermes_cli.plugins import discover_plugins
+
+        discover_plugins()  # idempotent
+        from gateway.platform_registry import platform_registry
+
+        for plugin_entry in platform_registry.plugin_entries():
+            plugin_entries.setdefault(plugin_entry.name, plugin_entry)
+    except Exception:
+        _log.debug("plugin platform registry unavailable", exc_info=True)
+
     seen: set[str] = set()
     entries: list[dict[str, Any]] = []
 
+    # A plugin platform is reachable both as a (pseudo-)member of the enum
+    # and through the registry. Always hand its registry entry to the
+    # builder so the card's label / required env don't depend on which of
+    # the two happened to surface it first.
     for member in Platform.__members__.values():
         if member.value == "local":
             continue
         if member.value in seen:
             continue
         seen.add(member.value)
-        entries.append(_build_catalog_entry(member.value))
+        entries.append(
+            _build_catalog_entry(member.value, plugin_entries.get(member.value))
+        )
 
-    try:
-        from gateway.platform_registry import platform_registry
-
-        for plugin_entry in platform_registry.plugin_entries():
-            if plugin_entry.name in seen:
-                continue
-            seen.add(plugin_entry.name)
-            entries.append(_build_catalog_entry(plugin_entry.name, plugin_entry))
-    except Exception:
-        _log.debug("plugin platform registry unavailable", exc_info=True)
+    for name, plugin_entry in plugin_entries.items():
+        if name in seen:
+            continue
+        seen.add(name)
+        entries.append(_build_catalog_entry(name, plugin_entry))
 
     order = {pid: idx for idx, pid in enumerate(_PLATFORM_ORDER)}
     entries.sort(

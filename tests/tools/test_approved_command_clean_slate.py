@@ -225,12 +225,17 @@ def test_execute_code_non_approved_still_interrupts_on_stale_bit(monkeypatch):
     )
     set_interrupt(True)
 
+    # The sleep must comfortably outlast the kill itself: _kill_process_group
+    # walks the process table via psutil before signalling, which on a
+    # loaded host has taken longer than 0.5s — the script then finished and
+    # printed before SIGTERM landed. A killed script never pays the sleep.
     result = json.loads(execute_code(
-        code='import time; time.sleep(0.5); print("CODE_DONE")',
+        code='import time; time.sleep(30); print("CODE_DONE")',
         task_id="test-clean-slate-2",
     ))
 
     # Killed on the first poll before the script can print.
+    assert result["status"] == "interrupted", result
     assert "CODE_DONE" not in result["output"], result
 
 
