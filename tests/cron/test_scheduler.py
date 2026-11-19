@@ -3175,6 +3175,34 @@ class TestParallelTick:
         assert start_s2 >= end_s1, "Jobs ran concurrently despite max_parallel=1"
 
 
+    def test_negative_max_parallel_runs_unbounded_instead_of_crashing(self, monkeypatch):
+        """A negative limit must not make every tick raise (ThreadPoolExecutor
+        rejects max_workers < 1), which would stop all cron jobs."""
+        monkeypatch.setenv("HERMES_CRON_MAX_PARALLEL", "-1")
+        ran = []
+
+        def mock_run_job(job, *, defer_agent_teardown=None):
+            ran.append(job["id"])
+            return (True, "output", "response", None)
+
+        jobs = [
+            {"id": "n1", "name": "n1", "deliver": "local"},
+            {"id": "n2", "name": "n2", "deliver": "local"},
+        ]
+
+        with patch("cron.scheduler.get_due_jobs", return_value=jobs), \
+             patch("cron.scheduler.advance_next_run"), \
+             patch("cron.scheduler.run_job", side_effect=mock_run_job), \
+             patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
+             patch("cron.scheduler._deliver_result", return_value=None), \
+             patch("cron.scheduler.mark_job_run"):
+            from cron.scheduler import tick
+            result = tick(verbose=False)
+
+        assert result == 2
+        assert sorted(ran) == ["n1", "n2"]
+
+
 class TestDeliverResultTimeoutCancelsFuture:
     """When future.result(timeout=60) raises TimeoutError in the live adapter
     delivery path, the outcome depends on whether the coroutine was already

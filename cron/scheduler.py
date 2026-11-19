@@ -3591,6 +3591,17 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
             except Exception:
                 pass
 
+        # A negative limit (e.g. ``max_parallel_jobs: -1`` meant as
+        # "unlimited") would make ThreadPoolExecutor raise ValueError here on
+        # every tick — after next_run_at was already advanced above — so no
+        # cron job would ever run again. Treat it as unbounded instead.
+        if _max_workers is not None and _max_workers < 1:
+            logger.warning(
+                "Ignoring cron max parallel jobs value %d (must be >= 1); running unbounded",
+                _max_workers,
+            )
+            _max_workers = None
+
         if verbose:
             logger.info(
                 "Running %d job(s) in parallel (max_workers=%s)",
