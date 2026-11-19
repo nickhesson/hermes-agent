@@ -1097,10 +1097,16 @@ def _resolve_single_delivery_target(job: dict, deliver_value: str) -> Optional[d
 
     origin = _resolve_origin(job)
 
-    if deliver_value == "local":
+    # ``local`` / ``origin`` and bare platform names are matched
+    # case-insensitively: a stored "Origin" or "Telegram" used to fall through
+    # to "unknown platform" (no delivery at all) or skip the origin chat in
+    # favour of the home channel.
+    keyword = deliver_value.strip().lower()
+
+    if keyword == "local":
         return None
 
-    if deliver_value == "origin":
+    if keyword == "origin":
         if origin:
             return {
                 "platform": origin["platform"],
@@ -1158,9 +1164,9 @@ def _resolve_single_delivery_target(job: dict, deliver_value: str) -> Optional[d
         }
 
     platform_name = deliver_value
-    if origin and origin.get("platform") == platform_name:
+    if origin and str(origin.get("platform") or "").lower() == keyword:
         return {
-            "platform": platform_name,
+            "platform": origin["platform"],
             "chat_id": str(origin["chat_id"]),
             "thread_id": origin.get("thread_id"),
         }
@@ -1234,7 +1240,7 @@ def _resolve_delivery_targets(job: dict) -> List[dict]:
     existing dedup pass.
     """
     deliver = _normalize_deliver_value(job.get("deliver", "local"))
-    if deliver == "local":
+    if deliver.strip().lower() == "local":
         return []
 
     raw_parts = [p.strip() for p in deliver.split(",") if p.strip()]
@@ -2100,6 +2106,12 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
             argv,
             capture_output=True,
             text=True,
+            # Decode explicitly and leniently: with the locale default, one
+            # non-UTF-8 byte in the script's output (a latin-1 page, binary
+            # noise) raised UnicodeDecodeError and discarded the whole run as
+            # "Script execution failed".
+            encoding="utf-8",
+            errors="replace",
             timeout=script_timeout,
             cwd=str(path.parent),
             env=_sanitize_subprocess_env(os.environ.copy()),

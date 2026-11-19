@@ -171,6 +171,20 @@ class TestRunJobScript:
         assert success is True
         assert output == "ABSENT"
 
+    def test_script_non_utf8_output_is_kept(self, cron_env):
+        """A stray non-UTF-8 byte in the output must not fail the whole run."""
+        from cron.scheduler import _run_job_script
+
+        script = cron_env / "scripts" / "latin1.py"
+        script.write_text(textwrap.dedent("""\
+            import sys
+            sys.stdout.buffer.write(b"caf\\xe9 ok\\n")
+        """))
+
+        success, output = _run_job_script(str(script))
+        assert success is True
+        assert output.startswith("caf") and output.endswith("ok")
+
     def test_script_empty_output(self, cron_env):
         from cron.scheduler import _run_job_script
 

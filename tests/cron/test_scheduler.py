@@ -374,6 +374,44 @@ class TestResolveDeliveryTarget:
             "thread_id": "17585",
         }
 
+    @pytest.mark.parametrize("deliver", ["Telegram", "TELEGRAM", " telegram "])
+    def test_bare_platform_matches_origin_case_insensitively(self, deliver):
+        """A differently-cased platform name must still pick the origin chat
+        rather than skipping it for the home channel."""
+        job = {
+            "deliver": deliver,
+            "origin": {"platform": "telegram", "chat_id": "-1001", "thread_id": "17585"},
+        }
+
+        assert _resolve_delivery_target(job) == {
+            "platform": "telegram",
+            "chat_id": "-1001",
+            "thread_id": "17585",
+        }
+
+    @pytest.mark.parametrize("deliver", ["Origin", "ORIGIN"])
+    def test_origin_keyword_is_case_insensitive(self, deliver):
+        job = {
+            "deliver": deliver,
+            "origin": {"platform": "telegram", "chat_id": "-1001", "thread_id": None},
+        }
+
+        assert _resolve_delivery_target(job) == {
+            "platform": "telegram",
+            "chat_id": "-1001",
+            "thread_id": None,
+        }
+
+    @pytest.mark.parametrize("deliver", ["Local", "LOCAL"])
+    def test_local_keyword_is_case_insensitive(self, deliver, monkeypatch):
+        monkeypatch.setenv("TELEGRAM_HOME_CHANNEL", "-2002")
+        job = {
+            "deliver": deliver,
+            "origin": {"platform": "telegram", "chat_id": "-1001"},
+        }
+
+        assert _resolve_delivery_target(job) is None
+
     def test_bare_platform_falls_back_to_home_channel(self, monkeypatch):
         monkeypatch.setenv("TELEGRAM_HOME_CHANNEL", "-2002")
         job = {
