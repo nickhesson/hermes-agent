@@ -101,6 +101,31 @@ class TestGetDefaultHermesRoot:
         assert get_default_hermes_root() == home / "AppData" / "Local" / "hermes"
 
 
+class TestBlankAndMalformedEnv:
+    """Blank or malformed env values must not break import or path resolution."""
+
+    def test_whitespace_hermes_home_is_treated_as_unset(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", "   ")
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        monkeypatch.setattr(hermes_constants.sys, "platform", "linux")
+
+        assert get_default_hermes_root() == tmp_path / ".hermes"
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [("", 22), ("   ", 22), ("abc", 22), ("0", 22), ("-3", 22), ("20", 20), (" v24 ", 24)],
+    )
+    def test_node_target_major_parsing(self, monkeypatch, raw, expected):
+        monkeypatch.setenv("HERMES_NODE_TARGET_MAJOR", raw)
+
+        assert hermes_constants._read_node_target_major() == expected
+
+    def test_node_target_major_defaults_when_unset(self, monkeypatch):
+        monkeypatch.delenv("HERMES_NODE_TARGET_MAJOR", raising=False)
+
+        assert hermes_constants._read_node_target_major() == 22
+
+
 class TestGetHermesHome:
     """Tests for get_hermes_home() platform-aware fallback."""
 

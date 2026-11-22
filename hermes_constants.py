@@ -128,7 +128,9 @@ def get_default_hermes_root() -> Path:
     Import-safe — no dependencies beyond stdlib.
     """
     native_home = _get_platform_default_hermes_home()
-    env_home = os.environ.get("HERMES_HOME", "")
+    # Strip like get_hermes_home() does, so a whitespace-only value means
+    # "unset" in both places instead of resolving to a directory named " ".
+    env_home = os.environ.get("HERMES_HOME", "").strip()
     if not env_home:
         return native_home
     env_path = Path(env_home)
@@ -287,7 +289,24 @@ def _candidate_node_command_names(command: str) -> list[str]:
     return [f"{base}.cmd", f"{base}.exe", base]
 
 
-_HERMES_NODE_TARGET_MAJOR = int(os.environ.get("HERMES_NODE_TARGET_MAJOR", "22"))
+_DEFAULT_NODE_TARGET_MAJOR = 22
+
+
+def _read_node_target_major() -> int:
+    """Return ``HERMES_NODE_TARGET_MAJOR`` as a positive int, else the default.
+
+    This runs at import time in a module every entry point loads, so a blank
+    or malformed value (``HERMES_NODE_TARGET_MAJOR=`` in ``.env``, ``v22``)
+    must fall back instead of raising — ``node-bootstrap.sh`` likewise treats
+    an empty value as the default.
+    """
+    raw = os.environ.get("HERMES_NODE_TARGET_MAJOR", "").strip().lstrip("vV")
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return _DEFAULT_NODE_TARGET_MAJOR
+
+
+_HERMES_NODE_TARGET_MAJOR = _read_node_target_major()
 _managed_node_heal_attempted = False
 _NODE_BOOTSTRAP_SCRIPT = Path(__file__).resolve().parent / "scripts" / "lib" / "node-bootstrap.sh"
 
