@@ -140,6 +140,12 @@ def _reuse_guard_harness(monkeypatch, *, existing_mode: str, network: bool):
     monkeypatch.setattr(docker_env, "find_docker", lambda: "/usr/bin/docker")
     monkeypatch.setattr(docker_env.subprocess, "run", fake_run)
     monkeypatch.setattr(docker_env.DockerEnvironment, "_storage_opt_supported", lambda self: False)
+    # The cgroup-limits probe runs once per process and issues its own
+    # ``docker run --rm ...``. Pin its cached result so the recorded commands
+    # are only the reuse path's — otherwise whichever test constructs the
+    # first DockerEnvironment in the process sees a stray "run" and the
+    # "must be reused" assertions fail depending on test order.
+    monkeypatch.setattr(docker_env, "_cgroup_limits_ok", True)
 
     docker_env.DockerEnvironment(
         image="python:3.11",
