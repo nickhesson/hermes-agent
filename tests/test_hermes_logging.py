@@ -881,6 +881,53 @@ class TestWindowsConcurrentLogLockTimeout:
             handler.close()
 
 
+class TestMalformedLoggingConfig:
+    """A hand-edited logging section must never stop Hermes from starting."""
+
+    def _agent_handler(self):
+        return [
+            h for h in hermes_logging.rotating_file_handlers()
+            if "agent.log" in getattr(h, "baseFilename", "")
+        ][0]
+
+    def test_numeric_level_is_accepted(self, hermes_home):
+        (hermes_home / "config.yaml").write_text("logging:\n  level: 10\n")
+
+        hermes_logging.setup_logging(hermes_home=hermes_home)
+
+        assert self._agent_handler().level == logging.DEBUG
+
+    def test_quoted_numbers_are_coerced(self, hermes_home):
+        (hermes_home / "config.yaml").write_text(
+            'logging:\n  max_size_mb: "2"\n  backup_count: "4"\n'
+        )
+
+        hermes_logging.setup_logging(hermes_home=hermes_home)
+
+        handler = self._agent_handler()
+        assert handler.maxBytes == 2 * 1024 * 1024
+        assert handler.backupCount == 4
+
+    def test_unusable_values_fall_back_to_defaults(self, hermes_home):
+        (hermes_home / "config.yaml").write_text(
+            "logging:\n  level: BASIC_FORMAT\n  max_size_mb: lots\n  backup_count: -1\n"
+        )
+
+        hermes_logging.setup_logging(hermes_home=hermes_home)
+
+        handler = self._agent_handler()
+        assert handler.level == logging.INFO
+        assert handler.maxBytes == 5 * 1024 * 1024
+        assert handler.backupCount == 3
+
+    def test_level_name_is_case_and_whitespace_insensitive(self, hermes_home):
+        (hermes_home / "config.yaml").write_text('logging:\n  level: " debug "\n')
+
+        hermes_logging.setup_logging(hermes_home=hermes_home)
+
+        assert self._agent_handler().level == logging.DEBUG
+
+
 class TestReadLoggingConfig:
     """_read_logging_config() reads from config.yaml."""
 

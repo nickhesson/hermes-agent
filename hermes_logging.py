@@ -307,10 +307,20 @@ def setup_logging(
     # Read config defaults (best-effort — config may not be loaded yet).
     cfg_level, cfg_max_size, cfg_backup = _read_logging_config()
 
-    level_name = (log_level or cfg_level or "INFO").upper()
-    level = getattr(logging, level_name, logging.INFO)
-    max_bytes = (max_size_mb or cfg_max_size or 5) * 1024 * 1024
-    backups = backup_count or cfg_backup or 3
+    # config.yaml is hand-edited: tolerate a numeric level, quoted numbers and
+    # unknown names instead of failing startup over a logging preference.
+    level = _coerce_log_level(log_level)
+    if level is None:
+        level = _coerce_log_level(cfg_level)
+    if level is None:
+        level = logging.INFO
+    max_bytes = int(
+        (_coerce_positive_number(max_size_mb) or _coerce_positive_number(cfg_max_size) or 5)
+        * 1024 * 1024
+    )
+    backups = int(
+        _coerce_positive_number(backup_count) or _coerce_positive_number(cfg_backup) or 3
+    )
 
     # Lazy import to avoid circular dependency at module load time.
     from agent.redact import RedactingFormatter
@@ -757,6 +767,40 @@ def _add_rotating_handler(
     # Route through the async queue instead of ``logger.addHandler(handler)`` so
     # the rotation-lock wait never runs on the caller's (often event-loop) thread.
     _register_queued_handler(handler)
+
+
+def _coerce_log_level(value) -> Optional[int]:
+    """Return a logging level for *value*, or ``None`` when it is not one.
+
+    Accepts a level name in any case (``"debug"``) or a numeric level
+    (``10`` / ``"10"``).
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if not isinstance(value, str):
+        return None
+    name = value.strip().upper()
+    if not name:
+        return None
+    if name.isdigit():
+        return int(name)
+    level = logging.getLevelName(name)
+    return level if isinstance(level, int) else None
+
+
+def _coerce_positive_number(value) -> Optional[float]:
+    """Return *value* as a positive number, or ``None`` when it is not one."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")) or number <= 0:
+        return None
+    return number
 
 
 def _read_logging_config():
