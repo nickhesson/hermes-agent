@@ -430,8 +430,16 @@ def env_float(key: str, default: float = 0.0) -> float:
 
 
 def env_bool(key: str, default: bool = False) -> bool:
-    """Read an environment variable as a boolean."""
-    return is_truthy_value(os.getenv(key, ""), default=default)
+    """Read an environment variable as a boolean, with fallback.
+
+    An unset or blank variable yields *default*, matching ``env_int`` and
+    ``env_float``. (Passing ``""`` through ``is_truthy_value`` would always
+    be False, silently ignoring ``default=True``.)
+    """
+    raw = os.getenv(key, "").strip()
+    if not raw:
+        return default
+    return is_truthy_value(raw, default=default)
 
 
 # ─── Proxy Helpers ────────────────────────────────────────────────────────────

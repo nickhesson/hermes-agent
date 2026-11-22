@@ -1,6 +1,6 @@
 """Tests for shared truthy-value helpers."""
 
-from utils import env_var_enabled, is_truthy_value
+from utils import env_bool, env_var_enabled, is_truthy_value
 
 
 def test_is_truthy_value_accepts_common_truthy_strings():
@@ -27,3 +27,20 @@ def test_env_var_enabled_uses_shared_truthy_rules(monkeypatch):
 
     monkeypatch.setenv("HERMES_TEST_BOOL", "no")
     assert env_var_enabled("HERMES_TEST_BOOL") is False
+
+
+def test_env_bool_falls_back_to_default_when_unset_or_blank(monkeypatch):
+    monkeypatch.delenv("HERMES_TEST_BOOL", raising=False)
+    assert env_bool("HERMES_TEST_BOOL", default=True) is True
+    assert env_bool("HERMES_TEST_BOOL") is False
+
+    monkeypatch.setenv("HERMES_TEST_BOOL", "   ")
+    assert env_bool("HERMES_TEST_BOOL", default=True) is True
+
+
+def test_env_bool_explicit_value_overrides_default(monkeypatch):
+    monkeypatch.setenv("HERMES_TEST_BOOL", "off")
+    assert env_bool("HERMES_TEST_BOOL", default=True) is False
+
+    monkeypatch.setenv("HERMES_TEST_BOOL", "On")
+    assert env_bool("HERMES_TEST_BOOL", default=False) is True
