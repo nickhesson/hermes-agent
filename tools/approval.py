@@ -22,6 +22,7 @@ from typing import Any, Iterable, Optional
 from utils import env_var_enabled, is_truthy_value
 from agent.i18n import t
 from tools import approval_context
+from tools.approval_policy import is_nonpersistent_plugin_rule, persistent_keys
 from tools.approval_context import (
     _get_session_platform, _is_cron_approval_context,
     _is_gateway_approval_context, _is_interactive_cli, _is_single_query_approval_context,
@@ -318,6 +319,8 @@ def get_pending_gateway_approval(session_key: str) -> dict | None:
 
 def approve_session(session_key: str, pattern_key: str):
     """Approve a pattern for this session and the profile executing it."""
+    if is_nonpersistent_plugin_rule(pattern_key):
+        return
     with _lock:
         _session_approved.setdefault(_session_grant_key(session_key), set()).add(pattern_key)
 
@@ -459,7 +462,7 @@ def _approval_scope(session_key: str, pattern_key: str) -> str | None:
     Accepts the canonical key and the legacy regex-derived key so existing command_allowlist
     entries survive key migrations. The scan-incomplete key is never pre-approved: only a human
     may approve that finding, once, so a hand-edited command_allowlist or session entry is ignored."""
-    if pattern_key == _SCAN_INCOMPLETE_DESCRIPTION:
+    if pattern_key == _SCAN_INCOMPLETE_DESCRIPTION or is_nonpersistent_plugin_rule(pattern_key):
         return None
     aliases = _approval_key_aliases(pattern_key)
     with _lock:
@@ -489,12 +492,15 @@ def _is_permanently_approved(pattern_key: str) -> bool:
 
 def approve_permanent(pattern_key: str):
     """Add a pattern to the permanent allowlist."""
+    if is_nonpersistent_plugin_rule(pattern_key):
+        return
     with _lock:
         _permanent_set().add(pattern_key)
 
 
 def load_permanent(patterns: set):
     """Bulk-load permanent allowlist entries from config."""
+    patterns = persistent_keys(patterns)
     with _lock:
         governing = _permanent_set()
         governing.clear()
@@ -539,7 +545,7 @@ def _read_permanent_allowlist() -> set:
         return set()
     if legacy:
         logger.warning("Recovered legacy string command_allowlist; re-save it as a list of strings.")
-    return set(raw)
+    return persistent_keys(set(raw))
 
 
 # What ``command_allowlist`` held the last time this process synchronised with the
@@ -593,7 +599,7 @@ def save_permanent_allowlist(patterns: set):
         with _lock:
             key = _baseline_key()
             baseline = _permanent_baseline_by_home.get(key, set())
-            merged = on_disk | (set(patterns) - baseline)
+            merged = persistent_keys(on_disk | (set(patterns) - baseline))
             config["command_allowlist"] = sorted(merged)
             save_config(config)
             _permanent_baseline_by_home[key] = set(merged)
@@ -610,7 +616,20 @@ def is_approval_bypass_active_for_session(session_key: str) -> bool:
     """Canonical three-source bypass check: process ``--yolo`` (frozen at import), the
     session-scoped gateway ``/yolo`` toggle, ``approvals.mode: off``. Pure bypass
     sub-expression only — hardline blocklist / permanent allowlist are the caller's job."""
-    return (_YOLO_MODE_FROZEN or is_session_yolo_enabled(session_key) or approval_context._get_approval_mode() == "off")
+    return (_YOLO_MODE_FROZEN or is_session_yolo_enabled(session_key) or _mode_off_bypasses_current_context())
+
+
+def _mode_off_bypasses_current_context() -> bool:
+    """Global interactive convenience must not erase unattended deny policy."""
+    if approval_context._get_approval_mode() != "off":
+        return False
+    if _is_single_query_approval_context():
+        return approval_context._get_single_query_approval_mode() == "approve"
+    if _is_cron_approval_context():
+        return approval_context._get_cron_approval_mode() == "approve"
+    if _is_unattended_platform_approval_context():
+        return approval_context._get_unattended_approval_mode() == "approve"
+    return True
 
 
 def is_approval_bypass_active() -> bool:
@@ -1013,7 +1032,8 @@ def _smart_gate(spec: _GateSpec, command: str, description: str, pattern_key: st
 def _human_decision(spec: _GateSpec, *, command: str, description: str,
                     pattern_key: str, pattern_keys: list[str],
                     session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
-                    is_ask: bool, smart: bool = False, pending_body=None) -> dict:
+                    is_ask: bool, smart: bool = False, persistence_allowed: bool = True,
+                    pending_body=None) -> dict:
     """Ask a human (after the optional guardian-LLM step) and turn the answer into the gate result.
 
     ``pattern_keys`` are what :func:`_persist_choice` stores on session/always; a smart-DENY
@@ -1037,7 +1057,8 @@ def _human_decision(spec: _GateSpec, *, command: str, description: str,
     # A command the scanners could not read to the end is approved one run at a time: a session or
     # always grant on its key would wave through every later command that trips the scan budget.
     # A manual-only class (an osascript program that can discard unsaved work) is one run too.
-    one_shot = smart_denied or manual_only or _SCAN_INCOMPLETE_DESCRIPTION in pattern_keys
+    one_shot = (not persistence_allowed or smart_denied or manual_only
+                or _SCAN_INCOMPLETE_DESCRIPTION in pattern_keys)
     allow_permanent = not one_shot
 
     def deny(template: str, outcome: str, **fmt) -> dict:
@@ -1228,13 +1249,18 @@ def _run_approval_gate(
     # ``approvals.mode: off`` is the third bypass source (the Desktop "Approvals: off" toggle writes it); the shell
     # guards honour it, so every action routed through this gate (computer_use, plugin rules, SSH-config writes,
     # dangerous-pattern prompts) must too, or "off" still prompts on those surfaces.
-    if _yolo_active() or approval_context._get_approval_mode() == "off":
+    fresh_human = is_nonpersistent_plugin_rule(pattern_key)
+    if (_yolo_active() or _mode_off_bypasses_current_context()) and not fresh_human:
         return _approved()
     session_key = get_current_session_key()
     if is_approved(session_key, pattern_key):
         return _approved()
 
     approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
+    if fresh_human and (any(_unattended_contexts()) or not (is_cli or is_gateway or is_ask)):
+        return _blocked("BLOCKED: this irreversible or unverified action requires a fresh human approval; "
+                        "remembered grants and unattended auto-approval do not authorize it.",
+                        pattern_key=pattern_key, description=description)
     if not is_cli and not is_gateway and not is_ask:
         log_args = (autoapprove_log_prefix, pattern_key, description)
         # Every unattended context resolves instantly — never a pending approval nobody can answer.
@@ -1276,6 +1302,7 @@ def _run_approval_gate(
         _ACTION_GATE, command=display_target, description=description, pattern_key=pattern_key,
         pattern_keys=pattern_keys or [pattern_key], session_key=session_key,
         approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
+        persistence_allowed=not fresh_human,
     )
 
 
@@ -1345,7 +1372,7 @@ def check_dangerous_command(command: str, env_type: str,
     if blocked is not None:
         return blocked
     unread = hardline_scan_incomplete(command)
-    if _yolo_active() or approval_context._get_approval_mode() == "off":
+    if _yolo_active() or _mode_off_bypasses_current_context():
         return _scan_incomplete_block(_NO_REVIEWER_BYPASS) if unread else _approved()
     if unread:
         _approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)

@@ -375,12 +375,15 @@ DEFAULT_CONTEXT_LENGTHS = {
 # /v1/responses). Unlisted Grok models still reason natively but 400 on the
 # parameter, so callers must send no `reasoning` key rather than a default `medium`.
 # grok-4.5/4.6 accept low/medium/high (default high) but REJECT "none", unlike grok-4.3.
-_GROK_EFFORT_CAPABLE_PREFIXES = ("grok-3-mini", "grok-4.20-multi-agent", "grok-4.3", "grok-4.5", "grok-4.6")
+_GROK_EFFORT_CAPABLE_PREFIXES = ("grok-3-mini", "grok-4.20-multi-agent", "grok-4.3", "grok-4.5", "grok-4.6", "grok-4.7")
 
 
 def grok_supports_reasoning_effort(model: str) -> bool:
     """Allowlist check (aggregator prefixes like ``x-ai/`` stripped); unknown Grok models get no effort dial."""
     name = (model or "").strip().lower().rsplit("/", 1)[-1]
+    # Do not newly enable an unrelated numeric family such as grok-4.70.
+    if name.startswith("grok-4.7"):
+        return is_grok_47_family(name)
     return bool(name) and any(name.startswith(prefix) for prefix in _GROK_EFFORT_CAPABLE_PREFIXES)
 
 
@@ -397,6 +400,12 @@ def openai_model_rejects_reasoning(model: str) -> bool:
     Responses ``reasoning`` parameter outright, so callers send no ``reasoning`` key at all."""
     name = (model or "").strip().lower().rsplit("/", 1)[-1]
     return bool(_OPENAI_NON_REASONING_RE.match(name))
+
+
+def is_grok_47_family(model: str) -> bool:
+    """Grok 4.7 has the same documented four-level effort vocabulary as 4.6."""
+    name = (model or "").strip().lower().replace("_", "-").rsplit("/", 1)[-1]
+    return name == "grok-4.7" or name.startswith("grok-4.7-")
 
 
 def is_grok_46_family(model: str) -> bool:

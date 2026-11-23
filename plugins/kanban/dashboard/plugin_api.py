@@ -574,21 +574,66 @@ class _StatusRejected(Exception):
 _RUNNING_DIRECT_MSG = "Cannot set status to 'running' directly; use the dispatcher/claim path"
 
 
-def _drag_to(conn, task_id: str, s: str) -> bool:
+# Held work may only return to a runnable column with separate human approval.
+# An unapproved exit from held into done/archived leaves held_exit, and the card
+# stays gated on reopen until an approved reopen writes held_exit_cleared.
+_HUMAN_HELD_STATUSES = frozenset({"review", "blocked", "scheduled"})
+_RUNNABLE_STATUSES = frozenset({"ready", "todo", "triage"})
+_FINISHED_STATUSES = frozenset({"done", "archived"})
+_HELD_EXIT_EVENT, _HELD_EXIT_CLEARED_EVENT = "held_exit", "held_exit_cleared"
+_HUMAN_GATE_DETAIL = "separate human approval required to reopen held work"
+
+
+def _held_exit_pending(conn, task_id: str) -> bool:
+    row = conn.execute(
+        "SELECT kind FROM task_events WHERE task_id = ? AND kind IN (?, ?) ORDER BY id DESC LIMIT 1",
+        (task_id, _HELD_EXIT_EVENT, _HELD_EXIT_CLEARED_EVENT)).fetchone()
+    return row is not None and row[0] == _HELD_EXIT_EVENT
+
+
+def _reopen_needs_human(conn, task_id: str, current_status: Optional[str], new_status: Optional[str],
+                        human_approved: bool) -> bool:
+    if human_approved or new_status not in _RUNNABLE_STATUSES:
+        return False
+    if current_status in _HUMAN_HELD_STATUSES:
+        return True
+    return current_status in _FINISHED_STATUSES and _held_exit_pending(conn, task_id)
+
+
+def _note_gate_event(conn, task_id: str, kind: str, payload: dict) -> None:
+    with kanban_db.write_txn(conn):
+        conn.execute(
+            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, NULL, ?, ?, ?)",
+            (task_id, kind, json.dumps(payload), int(time.time())))
+
+
+def _finish_recording_held_exit(conn, task_id: str, new_status: str, human_approved: bool, finish) -> bool:
+    before = kanban_db.get_task(conn, task_id)
+    ok = finish()
+    if ok and before is not None and before.status in _HUMAN_HELD_STATUSES and not human_approved:
+        _note_gate_event(conn, task_id, _HELD_EXIT_EVENT, {"from": before.status, "to": new_status})
+    return ok
+
+
+def _archive_gated(conn, task_id: str, *, human_approved: bool = False) -> bool:
+    return _finish_recording_held_exit(
+        conn, task_id, "archived", human_approved, lambda: kanban_db.archive_task(conn, task_id))
+
+
+def _drag_to(conn, task_id: str, s: str, *, human_approved: bool = False) -> bool:
     """Drag-drop into ready/todo/triage: blocked/scheduled -> ready re-opens via ``unblock_task``;
     leaving ``review`` goes through ``reopen_review_task`` (stale-run recovery, parent re-gate,
     ``review_reopened`` event) instead of a raw write; ``triage`` needs no current-state query."""
+    if not human_approved:
+        return _set_status_direct(conn, task_id, s, human_approved=False)
     current = kanban_db.get_task(conn, task_id) if s != "triage" else None
     if s == "ready" and current and current.status in ("blocked", "scheduled"):
         return kanban_db.unblock_task(conn, task_id)
     if current is not None and current.status == "review":
         return kanban_db.reopen_review_task(conn, task_id)
-    return _set_status_direct(conn, task_id, s)
+    return _set_status_direct(conn, task_id, s, human_approved=human_approved)
 
 
-# Status verb dispatch shared by PATCH /tasks/{id} and POST /tasks/bulk: (conn, task_id,
-# payload) -> ok. ``review`` uses request_review (never a block, so it can't trip unblock-loop
-# detection) and ``done`` pass ``force=True``: a dashboard action is a human override of a live worker claim.
 _STATUS_HANDLERS: dict[str, Any] = {
     "done": lambda conn, tid, p: kanban_db.complete_task(
         conn, tid, result=p.result, summary=p.summary, metadata=p.metadata, force=True),
@@ -601,14 +646,25 @@ _STATUS_HANDLERS: dict[str, Any] = {
     "triage": lambda conn, tid, p: _drag_to(conn, tid, "triage")}
 
 
-def _apply_status(conn, task_id: str, s: str, p, unknown_detail: str) -> bool:
+def _apply_status(conn, task_id: str, s: str, p, unknown_detail: str, *, human_approved: bool = False) -> bool:
     """Dispatch a status verb; raises ``_StatusRejected`` (user-facing message)
     for ``running`` or an unknown status (``unknown_detail``)."""
+    current = kanban_db.get_task(conn, task_id)
+    if current and _reopen_needs_human(conn, task_id, current.status, s, human_approved):
+        raise HTTPException(status_code=403, detail=_HUMAN_GATE_DETAIL)
+    if s in _RUNNABLE_STATUSES:
+        ok = _drag_to(conn, task_id, s, human_approved=human_approved)
+        if (ok and human_approved and current and current.status in _FINISHED_STATUSES
+                and _held_exit_pending(conn, task_id)):
+            _note_gate_event(conn, task_id, _HELD_EXIT_CLEARED_EVENT, {"from": current.status, "to": s})
+        return ok
     if s == "running":
         raise _StatusRejected(_RUNNING_DIRECT_MSG)
     handler = _STATUS_HANDLERS.get(s)
     if handler is None:
         raise _StatusRejected(unknown_detail)
+    if s == "done":
+        return _finish_recording_held_exit(conn, task_id, "done", human_approved, lambda: handler(conn, task_id, p))
     return handler(conn, task_id, p)
 
 
@@ -633,15 +689,15 @@ _OVERRIDE_OPS = (
 )
 
 
-def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_deferred: bool) -> None:
+def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_deferred: bool, *, human_approved: bool = False) -> None:
     """PATCH status phase: 400 on a rejected verb, 409 when the transition is refused
     (naming the blocking parent(s) for ``ready``/``done``/``review`` so the UI renders an actionable toast)."""
     s = payload.status
     if s == "archived":
-        ok = kanban_db.archive_task(conn, task_id)
+        ok = _archive_gated(conn, task_id, human_approved=human_approved)
     else:
         with _map_errors(400, _StatusRejected, ValueError):
-            ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}")
+            ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}", human_approved=human_approved)
         if s == "review" and ok and review_assignee_deferred and not payload.assignee:
             ok = kanban_db.assign_task(conn, task_id, None)
     if ok:
@@ -689,8 +745,16 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
 
 @router.patch("/tasks/{task_id}")
 def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None)):
+    # Never expose human_approved as a FastAPI parameter: that permits query spoofing.
+    return _update_task_impl(task_id, payload, board=board, human_approved=False)
+
+
+def _update_task_impl(task_id: str, payload: UpdateTaskBody, *,
+                      board: Optional[str] = None, human_approved: bool = False):
     with _board_conn(board) as (board, conn):
-        _require_task(conn, task_id)
+        task = _require_task(conn, task_id)
+        if _reopen_needs_human(conn, task_id, task.status, payload.status, human_approved):
+            raise HTTPException(status_code=403, detail=_HUMAN_GATE_DETAIL)
         # For a combined assignee+review patch, request_review must capture the
         # current implementer before the task is routed to the reviewer.
         review_assignee_deferred = payload.status == "review" and payload.assignee is not None
@@ -698,7 +762,7 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
             with _map_errors(409, RuntimeError):
                 _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None))
         if payload.status is not None:
-            _patch_status(conn, task_id, payload, review_assignee_deferred)
+            _patch_status(conn, task_id, payload, review_assignee_deferred, human_approved=human_approved)
         for wanted, apply, _refused in _OVERRIDE_OPS:
             if wanted(payload):
                 with _map_errors(400, ValueError, RuntimeError):
@@ -737,7 +801,7 @@ def _parents_blocking_ready(conn: sqlite3.Connection, task_id: str) -> list:
     return [{"id": r["id"], "title": r["title"], "status": r["status"]} for r in rows]
 
 
-def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) -> bool:
+def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str, *, human_approved: bool = False) -> bool:
     """Direct status write for drag-drop moves without a structured verb (todo<->ready,
     running<->ready) + a ``status`` event. Leaving ``running`` closes the run as 'reclaimed'
     so attempt history isn't orphaned; the worker is killed only AFTER the txn commits."""
@@ -749,6 +813,8 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
             (task_id,)).fetchone()
         if prev is None:
             return False
+        if _reopen_needs_human(conn, task_id, prev["status"], new_status, human_approved):
+            raise HTTPException(status_code=403, detail=_HUMAN_GATE_DETAIL)
         if prev["status"] == "running" and new_status == "ready":
             resume_status = kanban_db._retry_status_for_run(conn, task_id, prev["current_run_id"])
             if resume_status == "review":
@@ -828,7 +894,7 @@ def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: 
 def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str], entry: dict) -> None:
     """Apply the bulk patch to one task, recording refusals in ``entry`` without aborting the
     remaining ops — except a rejected status verb (``_StatusRejected`` propagates)."""
-    if payload.archive and not kanban_db.archive_task(conn, tid):
+    if payload.archive and not _archive_gated(conn, tid):
         entry.update(ok=False, error="archive refused")
     if payload.status is not None and not payload.archive:
         s = payload.status
@@ -1268,6 +1334,8 @@ def get_task_log(task_id: str, tail: Optional[int] = Query(None, ge=1, le=2_000_
 def dispatch(dry_run: bool = Query(False), max_n: int = Query(8, alias="max"), board: Optional[str] = Query(None)):
     """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick."""
     with _board_conn(board) as (board, conn):
+        if board == "guard-regression-probes":
+            raise HTTPException(status_code=403, detail="Diagnostic board cannot dispatch workers")
         result = kbd.dispatch_once(conn, dry_run=dry_run, max_spawn=max_n, board=board)
         try:
             return asdict(result)  # DispatchResult is a dataclass
