@@ -265,6 +265,11 @@ def test_resolve_discovery_timeout_falls_back_on_bad_value(monkeypatch):
 def test_stale_generation_refresh_does_not_clobber_newer(monkeypatch):
     """A slower refresh that computed an OLDER registry generation must not
     overwrite a snapshot a newer-generation refresh already published."""
+    # Import model_tools BEFORE reading the generation: its first import
+    # registers every built-in tool and bumps registry._generation by dozens,
+    # which would leapfrog the "+5" below and make the refresh look newer
+    # whenever this test happens to run first.
+    import model_tools
     from tools import registry as _reg_mod
 
     agent = _agent(["read_file"])
@@ -273,7 +278,6 @@ def test_stale_generation_refresh_does_not_clobber_newer(monkeypatch):
     agent.tools = [_tool("read_file"), _tool("mcp_new_tool")]
     agent.valid_tool_names = {"read_file", "mcp_new_tool"}
 
-    import model_tools
     # This (stale) refresh computes only the old single-tool set.
     monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **kw: [_tool("read_file")])
 
