@@ -36,11 +36,15 @@ def _make_real_cli(**kwargs):
         "prompt_toolkit.completion": MagicMock(),
         "prompt_toolkit.formatted_text": MagicMock(),
     }
+    # Import ``cli`` before stubbing sys.modules. patch.dict restores
+    # sys.modules on exit, so a first import made inside the block would be
+    # dropped again, and a later ``patch("cli....")`` would then target a
+    # fresh module instead of the one this HermesCLI instance came from.
+    import cli as cli_mod
+
     with patch.dict(sys.modules, prompt_toolkit_stubs), patch.dict(
         "os.environ", clean_env, clear=False
     ):
-        import cli as cli_mod
-
         cli_mod = importlib.reload(cli_mod)
         with patch.object(cli_mod, "get_tool_definitions", return_value=[]), patch.dict(
             cli_mod.__dict__, {"CLI_CONFIG": clean_config}
