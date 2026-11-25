@@ -545,6 +545,12 @@ cron:
 
 ### Automatic re-runs when the model was unreachable
 
+The same bounded retry policy covers a gateway that is still starting or draining,
+but only when it refused the connection **before the job was submitted**. A lost
+reply after submission remains an unknown execution requiring reconciliation;
+Hermes never blindly repeats possibly completed work. A failed attempt remains
+visible in run history even while its notification is held for an automatic retry.
+
 A recurring job whose run fails with a transient network or DNS error before
 a single model call was made — the classic case is a fire right after the
 computer wakes, while the VPN or Wi-Fi is still reconnecting — does not sit
@@ -594,7 +600,7 @@ not on every run. Each failure is recorded as a durable **incident**, keyed by
 the job plus a normalized signature of the error text (case, whitespace and
 measured durations such as `idle for 603s` are ignored), in the same per-profile
 ledger database as the execution history; the first failure of a signature is
-always delivered, and repeats are then withheld while the incident is `alerted`
+delivered unless a safe automatic retry is pending, and repeats are then withheld while the incident is `alerted`
 (the run is still recorded — `hermes cron runs` and the failure streak see it,
 only the ping is held back).
 
@@ -626,6 +632,15 @@ list reflects current health rather than every failure the job ever had. If
 the job later fails with the *same* error, the resolved incident re-opens as
 `detected` and you are alerted again. Acknowledged (`closed`) incidents are
 the exception: a success leaves them alone, and a repeat stays silent.
+
+Failure notices include the failed-run timestamp. Immediately before sending a
+queued incident notice, Hermes checks whether it is still current: a recovered
+or acknowledged failure is suppressed. If a failure notice was already delivered,
+the next successful run queues one dated recovery notice to the same failure
+notification route, even when the job normally returns `[SILENT]`. A recovery
+notice is suppressed if the job fails again before delivery. Failures that recovered
+without ever notifying you stay silent. Recovery means the job reported successful
+completion, not an independent audit of its business output.
 
 Incident lifecycle: `detected` (failure recorded) → `alerted` (at least one
 failure ping reached delivery; `alerted_at` is the latest one and starts the

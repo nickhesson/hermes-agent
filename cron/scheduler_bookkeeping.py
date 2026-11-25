@@ -109,9 +109,11 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     if delivery_outcome == "queued":
         # A drain that already finished this send (cron/delivery_outcome.py) is the real outcome.
         delivery_outcome = settled_outcome(execution_id) or "queued"
-    if delivery_outcome in ("delivered", "not_configured") and not d.success:
-        # Failure ping left the process (or had a configured target): mark the incident alerted.
-        scheduler._mark_incident_alerted(d.failure_incident_id)
+    if delivery_outcome == "delivered" and not d.success and not job.get("last_delivery_queued"):
+        # The queue drain owns confirmation for queued sends; its transport evidence is not
+        # present on this worker's job snapshot. Missing targets are not delivery evidence.
+        scheduler._mark_incident_alerted(d.failure_incident_id, job.get("_failure_incident_seen_at"),
+                                        confirmed=not bool(job.get("last_delivery_unverified")))
     from functools import partial
     from cron.executions import FIRER_FINISHED_STATES, get_execution, recover_receipted_execution
     finish = partial(recover_receipted_execution, job_id=job['id']) if recovered else scheduler.finish_execution

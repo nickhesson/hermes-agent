@@ -371,6 +371,9 @@ def _upsert_incident_for_failure(
         incident_id, _is_new = upsert_incident(
             job["id"], str(error or ""), job_name=job.get("name"), output_file=output_file)
         incident = get_incident(incident_id)
+        if incident:
+            job["_failure_incident_seen_at"] = incident["last_seen_at"]
+            job["_failure_incident_id"] = incident_id
         state = incident.get("state") if incident else None
         withheld = state == "closed" or (state == "alerted" and _repeat_alert_withheld(incident))
         return withheld, incident_id
@@ -388,18 +391,21 @@ def _resolve_incidents_for_recovered_job(job: dict) -> None:
         from cron.incidents import close_incidents_for_recovered_job
 
         close_incidents_for_recovered_job(job["id"])
+        from cron.incident_delivery import queue_recoveries
+        queue_recoveries(job)
     except Exception as exc:
         logger.debug("Incident store unavailable for job %s (delivery unaffected): %s", job["id"], exc)
 
 
-def _mark_incident_alerted(incident_id: Optional[str]) -> None:
+def _mark_incident_alerted(incident_id: Optional[str], expected_last_seen: Optional[str] = None,
+                         *, confirmed: bool = True) -> None:
     """Best-effort: mark incident ``alerted`` (no-op for closed; never resurrects an acked one)."""
     if not incident_id:
         return
     try:
         from cron.incidents import set_incident_state
 
-        set_incident_state(incident_id, "alerted")
+        set_incident_state(incident_id, "alerted", expected_last_seen=expected_last_seen, confirmed=confirmed)
     except Exception as exc:
         logger.debug("Failed marking incident %s alerted: %s", incident_id, exc)
 
@@ -1358,27 +1364,9 @@ def _reclaim_fds_best_effort() -> None:
 
 
 def drain_delivery_queue(adapters, loop) -> int:
-    """Send queued worker results through this gateway's live adapters."""
-    from cron.delivery_queue import _path, drain
-
-    # Only restart-safe workers create the queue file.  Every gateway (macOS,
-    # Windows, launchd, Docker) runs this housekeeping tick, so skip the sqlite
-    # open/create entirely until a worker has actually queued something.
-    if not _path().exists():
-        return 0
-    def send(queued_job, queued_content, queued_for_failure):
-        error = _deliver_result(
-            queued_job, queued_content, adapters=adapters, loop=loop,
-            for_failure=queued_for_failure,
-        )
-        # The ping left the process: book the incident alerted. A notice every target hid
-        # (warning notifications suppressed) is a durable disposition, not an alert.
-        if (not error and queued_for_failure
-                and not queued_job.get("_notification_all_targets_suppressed")):
-            _mark_incident_alerted(queued_job.get("_failure_incident_id"))
-        return error
-
-    return drain(send)
+    """Send queued results, checking incident state immediately before delivery."""
+    from cron.incident_delivery import drain_incident_queue
+    return drain_incident_queue(adapters, loop)
 
 
 _DEFAULT_SCRIPT_TIMEOUT = 3600  # seconds (1 hour)
@@ -2904,7 +2892,8 @@ def _compose_run_delivery(
         deliver_content = blocked_config_notice(job.get("name") or job["id"], _pf_text)
     elif success:
         deliver_content = final_response
-        _resolve_incidents_for_recovered_job(job)
+        if str(final_response or "").strip():
+            _resolve_incidents_for_recovered_job(job)
     else:
         # Record the job+error signature once; withhold the per-run ping while the operator
         # already acked it (closed) or was already told (alerted, inside the reminder cooldown).
@@ -2929,6 +2918,9 @@ def _compose_run_delivery(
                 # The one alert on entering a provider-window hold says so (#89376).
                 + hold_notice(job, job.get("_quota_hold_seconds"))
             )
+    if deliver_content and not success:
+        from cron.incident_delivery import failure_context
+        deliver_content += failure_context(job)
     return deliver_content, blocked_config, blocked_config_silent, incident_acked, failure_incident_id
 
 
@@ -3131,11 +3123,12 @@ def _deliver_crash_failure(
         return None, "suppressed_acked"
     delivery_error = None
     try:
+        from cron.incident_delivery import failure_context
         delivery_error = _deliver_result(
             job,
             # Same text as the normal failure delivery: this run also counts toward
             # failure_streak, so the nudge must leave through here too.
-            _summarize_cron_failure_for_delivery(job, err_text) + _failure_streak_nudge(job),
+            _summarize_cron_failure_for_delivery(job, err_text) + _failure_streak_nudge(job) + failure_context(job),
             adapters=adapters,
             loop=loop,
             for_failure=True,
@@ -3153,8 +3146,9 @@ def _deliver_crash_failure(
         normalized_deliver=normalized_deliver, incident_acked=False, success=False,
         delivery_queued=job.get("last_delivery_queued"),
         notification_suppressed=bool(job.get("_notification_all_targets_suppressed")))
-    if delivery_outcome in ("delivered", "not_configured"):
-        _mark_incident_alerted(failure_incident_id)
+    if delivery_outcome == "delivered":
+        _mark_incident_alerted(failure_incident_id, job.get("_failure_incident_seen_at"),
+                              confirmed=not bool(job.get("last_delivery_unverified")))
     return delivery_error, delivery_outcome
 
 

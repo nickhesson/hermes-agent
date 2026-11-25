@@ -1,5 +1,8 @@
 """Automatic bounded re-runs for scheduled fires that never reached the model.
 
+Gateway startup/drain refusals before submission use this same ladder. A lost reply
+after submission is explicitly excluded by scheduler_authority's admission journal.
+
 Inspired by Claude Cowork (desktop changelog v1.46388.1, 2026-09-04): "automatic re-runs
 (after 5, 15, and 30 minutes) for a scheduled task that could not reach the model at all,
 for example right after the computer wakes behind a VPN."

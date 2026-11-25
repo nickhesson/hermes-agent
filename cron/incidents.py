@@ -93,6 +93,8 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     )
     # Ledgers created before the alert-once gate lack ``alerted_at``; add it in place.
     add_column_if_missing(conn, "cron_incidents", "alerted_at", "alerted_at TEXT")
+    add_column_if_missing(conn, "cron_incidents", "recovery_pending", "recovery_pending INTEGER NOT NULL DEFAULT 0")
+    add_column_if_missing(conn, "cron_incidents", "alert_confirmed", "alert_confirmed INTEGER NOT NULL DEFAULT 0")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_cron_incidents_job "
         "ON cron_incidents(job_id)"
@@ -181,6 +183,8 @@ def upsert_incident(
                    SET last_seen_at=?, error=?, output_file=?,
                        state=CASE WHEN state='resolved' THEN 'detected' ELSE state END,
                        alerted_at=CASE WHEN state='resolved' THEN NULL ELSE alerted_at END,
+                       recovery_pending=CASE WHEN state='resolved' THEN 0 ELSE recovery_pending END,
+                       alert_confirmed=CASE WHEN state='resolved' THEN 0 ELSE alert_confirmed END,
                        closed_at=CASE WHEN state='resolved' THEN NULL ELSE closed_at END
                    WHERE id=?""",
                 (now, stored_error, output_file, incident_id),
@@ -197,7 +201,8 @@ def upsert_incident(
         return incident_id, True
 
 
-def set_incident_state(incident_id: str, state: str) -> bool:
+def set_incident_state(incident_id: str, state: str, *, expected_last_seen: Optional[str] = None,
+                       confirmed: bool = True) -> bool:
     """Transition an incident's lifecycle state; return whether it changed. ``closed`` is terminal
     for that signature (re-open happens by a changed error minting a NEW incident). Unknown states
     are rejected (no-op, ``False``). ``alerted`` also stamps ``alerted_at`` — every time, so the
@@ -207,14 +212,20 @@ def set_incident_state(incident_id: str, state: str) -> bool:
     now = _hermes_now().isoformat()
     with _transaction() as conn:
         row = conn.execute(
-            "SELECT state FROM cron_incidents WHERE id=?", (incident_id,)
+            "SELECT state, last_seen_at FROM cron_incidents WHERE id=?", (incident_id,)
         ).fetchone()
         if row is None or row["state"] == "closed":
             return False
+        if expected_last_seen is not None and row["last_seen_at"] != expected_last_seen:
+            return False
         if state == "alerted":
             conn.execute(
-                "UPDATE cron_incidents SET state='alerted', alerted_at=? WHERE id=?",
-                (now, incident_id),
+                """UPDATE cron_incidents SET
+                   recovery_pending=CASE WHEN state='resolved' AND ? THEN 1 ELSE recovery_pending END,
+                   state=CASE WHEN state='resolved' THEN state ELSE 'alerted' END,
+                   alert_confirmed=MAX(alert_confirmed, ?),
+                   alerted_at=? WHERE id=?""",
+                (int(confirmed), int(confirmed), now, incident_id),
             )
             return True
         if row["state"] == state:
@@ -250,11 +261,40 @@ def close_incidents_for_recovered_job(job_id: str) -> int:
     now = _hermes_now().isoformat()
     with _transaction() as conn:
         cursor = conn.execute(
-            """UPDATE cron_incidents SET state='resolved', closed_at=?
+            """UPDATE cron_incidents SET state='resolved', closed_at=?,
+                   recovery_pending=CASE WHEN state='alerted' AND alert_confirmed=1 THEN 1 ELSE 0 END
                WHERE job_id=? AND state IN ('detected', 'alerted')""",
             (now, str(job_id or "")),
         )
         return int(cursor.rowcount or 0)
+
+
+def pending_recoveries(job_id: str) -> list[dict[str, Any]]:
+    """Recovery notices are owed only for incidents whose failure was actually sent."""
+    with _transaction() as conn:
+        rows = conn.execute(
+            "SELECT * FROM cron_incidents WHERE job_id=? AND state='resolved' AND recovery_pending=1",
+            (job_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def recovery_queued(incident_id: str, resolved_at: str) -> None:
+    """Only retire this resolution's outbox marker after its idempotent queue insert."""
+    with _transaction() as conn:
+        conn.execute(
+            "UPDATE cron_incidents SET recovery_pending=0 WHERE id=? AND state='resolved' AND closed_at=?",
+            (incident_id, resolved_at),
+        )
+
+
+def failed_since(job_id: str, resolved_at: str) -> bool:
+    """A different failure, even one already acknowledged, supersedes an old recovery."""
+    with _transaction() as conn:
+        return conn.execute(
+            "SELECT 1 FROM cron_incidents WHERE job_id=? AND julianday(last_seen_at)>julianday(?) LIMIT 1",
+            (job_id, resolved_at),
+        ).fetchone() is not None
 
 
 def _state_filter(state: Optional[str]) -> tuple[str, tuple]:
