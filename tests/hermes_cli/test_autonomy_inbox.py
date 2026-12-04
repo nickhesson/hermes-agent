@@ -983,3 +983,96 @@ def test_cron_failure_streak_weight_is_capped():
 
     assert thousands.roi_score == pytest.approx(three.roi_score, abs=1.0)
     assert thousands.why_it_matters == "This job failed its last 4102 runs in a row, so it is not doing its work."
+
+
+# ── delivery errors caused by configuration ──────────────────────────────────
+
+TELEGRAM_OFF = "platform 'telegram' not configured/enabled"
+
+
+def _undeliverable_cron(job_id: str, name: str, error: str) -> JobHealth:
+    from hermes_cli.autonomy.cron_health import job_health_from_record
+
+    return job_health_from_record(
+        {
+            "id": job_id,
+            "name": name,
+            "enabled": True,
+            "last_status": "ok",
+            "last_delivery_error": error,
+        }
+    )
+
+
+def test_misconfigured_delivery_ranks_like_a_repeated_failure_and_says_why():
+    misconfigured = item_from_job_health(_undeliverable_cron("job_a", "Nightly catalog refresh", TELEGRAM_OFF))
+    transient = item_from_job_health(
+        _undeliverable_cron("job_a", "Nightly catalog refresh", "telegram send timed out after 30s")
+    )
+    broken = item_from_job_health(_failing_cron(8))
+
+    assert misconfigured.roi_score > transient.roi_score
+    assert misconfigured.roi_score == pytest.approx(broken.roi_score, abs=1.0)
+    assert misconfigured.why_it_matters == (
+        "Every run drops this job's output: platform 'telegram' not configured/enabled. "
+        "That lasts until the platform is set up again or the job gets a new target."
+    )
+    assert misconfigured.nick_needs_to_do == (
+        "Decide whether to restore the delivery platform, retarget this job, or retire it."
+    )
+    assert transient.why_it_matters == "Cron failures can create stale or noisy autonomy signals."
+    assert transient.nick_needs_to_do.startswith("Review Hermes' cron hygiene proposal")
+    for item in (misconfigured, transient):
+        assert item.bucket == "Ready to Review"
+        assert item.constraints == "Approval required before cron mutation."
+
+
+def test_jobs_sharing_a_delivery_misconfiguration_become_one_card():
+    jobs = [
+        _undeliverable_cron("job_c", "KVS missing cash-close watchdog", TELEGRAM_OFF),
+        _undeliverable_cron("job_a", "GST readiness watch", TELEGRAM_OFF),
+        _undeliverable_cron("job_b", "Spam and phishing watch", TELEGRAM_OFF),
+        _undeliverable_cron("job_d", "Weekly digest", "no delivery target resolved for deliver=origin"),
+        _undeliverable_cron("job_e", "Price watch", "telegram send timed out after 30s"),
+    ]
+
+    items = build_inbox_items(job_health=jobs)
+    by_task = {item.linked_task_id: item for item in items}
+
+    group = by_task["cron-delivery:platform-telegram-not-configured-enabled"]
+    assert group.title == (
+        "Cron hygiene: 3 jobs cannot deliver their output (platform 'telegram' not configured/enabled)"
+    )
+    assert group.hermes_already_did == (
+        "Found 3 enabled cron jobs whose delivery fails for the same configuration reason: "
+        "GST readiness watch, KVS missing cash-close watchdog, Spam and phishing watch."
+    )
+    assert group.nick_needs_to_do == (
+        "Decide whether to restore the delivery platform, retarget these jobs, or retire them."
+    )
+    assert group.bucket == "Ready to Review"
+    assert group.constraints == "Approval required before cron mutation."
+    # The grouped jobs get no card of their own; a lone misconfiguration and a
+    # transient error keep theirs.
+    assert sorted(by_task) == ["cron-delivery:platform-telegram-not-configured-enabled", "cron:job_d", "cron:job_e"]
+    assert by_task["cron:job_d"].roi_score > by_task["cron:job_e"].roi_score
+
+
+def test_delivery_group_card_caps_the_job_list():
+    jobs = [_undeliverable_cron(f"job_{n:02d}", f"Watcher {n:02d}", TELEGRAM_OFF) for n in range(10)]
+
+    (group,) = build_inbox_items(job_health=jobs)
+
+    assert group.title.startswith("Cron hygiene: 10 jobs cannot deliver their output")
+    assert group.hermes_already_did.endswith("Watcher 06, Watcher 07, and 2 more.")
+    assert "Watcher 08" not in group.hermes_already_did
+
+
+def test_delivery_group_card_passes_the_executive_contract():
+    jobs = [_undeliverable_cron(f"job_{n}", f"Watcher {n}", TELEGRAM_OFF) for n in range(3)]
+
+    views = build_executive_inbox_views(build_inbox_items(job_health=jobs))
+
+    assert validate_executive_inbox_contract(views) == []
+    (card,) = views["executive_view"]["primary_cards"]
+    assert card.title.startswith("Cron hygiene: 3 jobs cannot deliver their output")

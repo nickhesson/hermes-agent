@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from hermes_cli.autonomy.cron_health import REPEATED_FAILURE_STREAK
+from hermes_cli.autonomy.cron_health import REPEATED_FAILURE_STREAK, config_delivery_reason
 from hermes_cli.autonomy.models import AutonomyLane, AutonomyPacket, JobHealth, NickInboxItem, PacketType, enum_value, to_jsonable
 from hermes_cli.autonomy.sanitizer import LEGACY_PATH_REDACTION, redact_text
 from hermes_cli.autonomy.scoring import compute_roi_score, should_research_first
@@ -1079,6 +1079,13 @@ def _job_instruction(job: JobHealth) -> tuple[str | None, str, str, str]:
             "Paused cron jobs may be intentional; no autonomous resume/retire action is assumed.",
             "Optional Cleanup",
         )
+    if job.hygiene_status == "delivery_error" and config_delivery_reason(job.last_delivery_error):
+        return (
+            "Decide whether to restore the delivery platform, retarget this job, or retire it.",
+            "draft cron hygiene proposal",
+            "Delivery is misconfigured; Hermes can draft a proposal but must not mutate cron or platform config without approval.",
+            "Ready to Review",
+        )
     if job.hygiene_status == "delivery_error":
         return (
             "Review Hermes' cron hygiene proposal; approval is required before any cron mutation.",
@@ -1117,8 +1124,14 @@ def item_from_job_health(job: JobHealth) -> NickInboxItem | None:
     if bucket != "Safe to Continue Autonomously" and enum_value(lane) == AutonomyLane.AUTO_CONTINUE.value:
         lane = AutonomyLane.APPROVAL_CARD if bucket == "Ready to Review" else AutonomyLane.AUTO_CONTINUE
     repeated = job.hygiene_status == "last_run_failed" and job.failure_streak >= REPEATED_FAILURE_STREAK
+    delivery_reason = config_delivery_reason(job.last_delivery_error) if job.hygiene_status == "delivery_error" else None
     if repeated:
         why = f"This job failed its last {job.failure_streak} runs in a row, so it is not doing its work."
+    elif delivery_reason:
+        why = (
+            f"Every run drops this job's output: {redact_text(delivery_reason)}. "
+            "That lasts until the platform is set up again or the job gets a new target."
+        )
     else:
         why = "Cron failures can create stale or noisy autonomy signals."
     item = NickInboxItem(
@@ -1137,11 +1150,12 @@ def item_from_job_health(job: JobHealth) -> NickInboxItem | None:
     )
     # Rank by the scheduler's real consecutive-failure count, capped at 3 like
     # failure-reflection packets: a job that failed for months should rise
-    # above one-off blips, not swamp every other card.
+    # above one-off blips, not swamp every other card.  A misconfigured
+    # delivery fails on every run, so it ranks like a repeated failure.
     if job.hygiene_status == "last_run_failed":
         failures = min(max(job.failure_streak, 1), REPEATED_FAILURE_STREAK)
     elif job.hygiene_status == "delivery_error":
-        failures = 1
+        failures = REPEATED_FAILURE_STREAK if delivery_reason else 1
     else:
         failures = 0
     return _finalize_item(
@@ -1151,6 +1165,66 @@ def item_from_job_health(job: JobHealth) -> NickInboxItem | None:
         blocked=False,
         source={"last_run_at": job.last_run_at},
         identity=f"cron:{job.job_id}:{job.name}",
+    )
+
+
+# Job names listed on a combined delivery card before it says "and N more".
+_DELIVERY_GROUP_NAME_LIMIT = 8
+
+
+def _config_delivery_groups(jobs: Iterable[JobHealth]) -> dict[str, list[JobHealth]]:
+    """Group jobs whose delivery fails for the same configuration reason.
+
+    Only groups of two or more: one disabled platform behind several jobs is
+    one decision for Nick, not one card per job.
+    """
+    groups: dict[str, list[JobHealth]] = {}
+    for job in jobs:
+        if job.hygiene_status != "delivery_error":
+            continue
+        reason = config_delivery_reason(job.last_delivery_error)
+        if reason:
+            groups.setdefault(reason, []).append(job)
+    return {reason: members for reason, members in groups.items() if len(members) >= 2}
+
+
+def item_from_config_delivery_group(reason: str, jobs: list[JobHealth]) -> NickInboxItem:
+    members = sorted(jobs, key=lambda job: (job.name.casefold(), job.job_id))
+    count = len(members)
+    safe_reason = redact_text(reason) or "delivery is misconfigured"
+    names = [redact_text(job.name) or job.job_id for job in members]
+    listed = ", ".join(names[:_DELIVERY_GROUP_NAME_LIMIT])
+    if count > _DELIVERY_GROUP_NAME_LIMIT:
+        listed += f", and {count - _DELIVERY_GROUP_NAME_LIMIT} more"
+    item = NickInboxItem(
+        bucket="Ready to Review",
+        title=f"Cron hygiene: {count} jobs cannot deliver their output ({safe_reason})",
+        why_it_matters=(
+            f"Every run of these {count} jobs drops its output: {safe_reason}. "
+            "That lasts until the platform is set up again or the jobs get a new target."
+        ),
+        hermes_already_did=f"Found {count} enabled cron jobs whose delivery fails for the same configuration reason: {listed}.",
+        nick_needs_to_do="Decide whether to restore the delivery platform, retarget these jobs, or retire them.",
+        estimated_nick_minutes=10,
+        risk_level="low",
+        suggested_action="draft cron hygiene proposal",
+        lane=AutonomyLane.APPROVAL_CARD,
+        constraints="Approval required before cron mutation.",
+        safety_notes="Delivery is misconfigured; Hermes can draft a proposal but must not mutate cron or platform config without approval.",
+        linked_task_id=f"cron-delivery:{_slug(reason)[:60]}",
+    )
+    text = _text(*(job.name for job in members), *(job.sensitivity for job in members), "delivery_error", reason)
+    latest_run = max(
+        (job.last_run_at for job in members if isinstance(job.last_run_at, (int, float))),
+        default=None,
+    )
+    return _finalize_item(
+        item,
+        text=text,
+        failures=REPEATED_FAILURE_STREAK,
+        blocked=False,
+        source={"last_run_at": latest_run},
+        identity=f"cron-delivery:{_slug(reason)}",
     )
 
 
@@ -1202,7 +1276,14 @@ def build_inbox_items(*, blocked_tasks: Iterable[dict] = (), packets: Iterable[A
         items.append(item_from_blocked_task(task))
     for packet in packets:
         items.append(item_from_packet(packet))
-    for job in job_health:
+    jobs = list(job_health)
+    delivery_groups = _config_delivery_groups(jobs)
+    grouped = {id(job) for members in delivery_groups.values() for job in members}
+    for reason, members in delivery_groups.items():
+        items.append(item_from_config_delivery_group(reason, members))
+    for job in jobs:
+        if id(job) in grouped:
+            continue
         item = item_from_job_health(job)
         if item is not None:
             items.append(item)

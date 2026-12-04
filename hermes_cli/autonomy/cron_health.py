@@ -31,6 +31,17 @@ _FAILURE_STATUSES = {"fail", "failed", "failure", "error", "errored", "timeout",
 # A job that failed this many runs in a row is broken, not flaky.  Matches the
 # kanban signal threshold (3 consecutive failures -> error severity).
 REPEATED_FAILURE_STREAK = 3
+# Delivery errors caused by configuration, not by a passing outage.  The
+# scheduler raises these on every run until the job's delivery target or the
+# platform's config changes, so the job's output is dropped every time even
+# though its own runs succeed.
+_CONFIG_DELIVERY_ERROR_MARKERS = (
+    "not configured/enabled",
+    "has no gateway credentials configured",
+    "no delivery target resolved",
+    "[blocked_config]",
+)
+_DELIVERY_REASON_MAX_CHARS = 160
 
 
 def jobs_file_for_profile(profile_path: str | Path) -> Path:
@@ -110,6 +121,23 @@ def _failure_streak(job: dict[str, Any]) -> int:
     return max(0, streak)
 
 
+def config_delivery_reason(error: object) -> str | None:
+    """Return a configuration-caused delivery error as one short line, else None.
+
+    Transient delivery failures (timeouts, rate limits) return None: they may
+    clear on the next run.
+    """
+    if not isinstance(error, str):
+        return None
+    line = " ".join(error.split())
+    folded = line.casefold()
+    if not any(marker in folded for marker in _CONFIG_DELIVERY_ERROR_MARKERS):
+        return None
+    if len(line) > _DELIVERY_REASON_MAX_CHARS:
+        line = line[: _DELIVERY_REASON_MAX_CHARS - 3].rstrip() + "..."
+    return line
+
+
 def _display_name(job: dict[str, Any], job_id: str) -> str:
     raw = str(job.get("name") or job.get("prompt") or job_id).strip() or job_id
     return f"{raw[:77]}..." if len(raw) > 80 else raw
@@ -131,6 +159,8 @@ def job_health_from_record(job: dict[str, Any]) -> JobHealth:
             notes += f"; repeated failure: the last {streak} runs failed"
         elif streak >= 2:
             notes += f"; the last {streak} runs failed"
+        elif hygiene == "delivery_error" and config_delivery_reason(job.get("last_delivery_error")):
+            notes += "; delivery is misconfigured, so every run's output is dropped"
     return JobHealth(
         job_id=job_id,
         name=name,

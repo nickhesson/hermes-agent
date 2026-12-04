@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from hermes_cli.autonomy.cron_health import job_health_from_record
+from hermes_cli.autonomy.cron_health import config_delivery_reason, job_health_from_record
 from hermes_cli.autonomy.models import AutonomyLane
 
 
@@ -110,3 +110,70 @@ def test_cron_signal_escalates_repeated_failures_like_kanban_tasks():
     assert flaky.severity == "warning"
     assert broken.severity == "error"
     assert broken.raw_json["failure_streak"] == REPEATED_FAILURE_STREAK
+
+
+# ── delivery errors caused by configuration ──────────────────────────────────
+
+TELEGRAM_OFF = "platform 'telegram' not configured/enabled"
+
+
+def _undeliverable_job(error, **extra):
+    record = {
+        "id": "job_d",
+        "name": "Routine local watcher",
+        "enabled": True,
+        "last_status": "ok",
+        "last_delivery_error": error,
+    }
+    record.update(extra)
+    return record
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TELEGRAM_OFF,
+        "platform 'signal' not configured/enabled (moved to the signal plugin)",
+        "delivery platform 'discord' has no gateway credentials configured (not connected)",
+        "no delivery target resolved for deliver=origin",
+        "[blocked_config] deliver target missing",
+    ],
+)
+def test_config_delivery_reason_recognizes_scheduler_config_errors(error):
+    assert config_delivery_reason(error) == error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [None, "", 42, "telegram send timed out after 30s", "HTTP 429 Too Many Requests", "connection reset by peer"],
+)
+def test_config_delivery_reason_ignores_transient_or_missing_errors(error):
+    assert config_delivery_reason(error) is None
+
+
+def test_config_delivery_reason_is_one_bounded_line():
+    reason = config_delivery_reason("no delivery target resolved\nfor deliver=" + "x" * 400)
+
+    assert "\n" not in reason
+    assert len(reason) == 160
+    assert reason.startswith("no delivery target resolved for deliver=")
+    assert reason.endswith("...")
+
+
+def test_cron_health_notes_say_misconfigured_delivery_drops_every_run():
+    misconfigured = job_health_from_record(_undeliverable_job(TELEGRAM_OFF))
+    transient = job_health_from_record(_undeliverable_job("telegram send timed out after 30s"))
+
+    assert misconfigured.hygiene_status == "delivery_error"
+    assert misconfigured.notes == (
+        "Cron hygiene status: delivery_error; delivery is misconfigured, so every run's output is dropped"
+    )
+    assert transient.notes == "Cron hygiene status: delivery_error"
+
+
+def test_cron_signal_escalates_misconfigured_delivery():
+    misconfigured = signal_from_job_health(job_health_from_record(_undeliverable_job(TELEGRAM_OFF)))
+    transient = signal_from_job_health(job_health_from_record(_undeliverable_job("telegram send timed out")))
+
+    assert misconfigured.severity == "error"
+    assert transient.severity == "warning"

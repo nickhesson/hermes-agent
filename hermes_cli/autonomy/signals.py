@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, is_dataclass
 
 from hermes_cli.autonomy.models import AutonomySignal, JobHealth
-from hermes_cli.autonomy.cron_health import REPEATED_FAILURE_STREAK
+from hermes_cli.autonomy.cron_health import REPEATED_FAILURE_STREAK, config_delivery_reason
 from hermes_cli.autonomy.sanitizer import SAFE_JOB_KEYS, SAFE_TASK_KEYS, redact_payload, redact_text
 
 def _safe_job_payload(job: JobHealth) -> dict:
@@ -31,6 +31,11 @@ def signal_from_task(task: dict) -> AutonomySignal | None:
         raw_json=redact_payload(task, allowed_keys=SAFE_TASK_KEYS),
     )
 
+def _persistently_broken(job: JobHealth) -> bool:
+    if job.failure_streak >= REPEATED_FAILURE_STREAK:
+        return True
+    return job.hygiene_status == "delivery_error" and config_delivery_reason(job.last_delivery_error) is not None
+
 def signal_from_job_health(job: JobHealth) -> AutonomySignal | None:
     if job.hygiene_status == "healthy":
         return None
@@ -40,7 +45,7 @@ def signal_from_job_health(job: JobHealth) -> AutonomySignal | None:
         signal_type="cron_hygiene",
         title=redact_text(f"Cron hygiene: {job.name}") or "Cron hygiene",
         body=redact_text(job.notes or job.last_delivery_error or job.last_status),
-        severity="error" if job.failure_streak >= REPEATED_FAILURE_STREAK else "warning",
+        severity="error" if _persistently_broken(job) else "warning",
         confidence=0.75,
         raw_json=_safe_job_payload(job),
     )
