@@ -874,6 +874,9 @@ class TestLaunchdServiceRecovery:
 
     def test_launchd_restart_self_requests_graceful_restart_without_kickstart(self, monkeypatch, capsys):
         calls = []
+        # Unresolved, as in a fresh process: the self-restart path must not
+        # probe launchctl for the domain either.
+        monkeypatch.setattr(gateway_cli, "_resolved_launchd_domain", None)
 
         monkeypatch.setattr(
             "gateway.status.get_running_pid",

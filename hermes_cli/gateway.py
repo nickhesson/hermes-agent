@@ -4318,7 +4318,6 @@ def _wait_for_gateway_exit(
 
 def launchd_restart():
     label = get_launchd_label()
-    target = f"{_launchd_domain()}/{label}"
     drain_timeout = _get_restart_drain_timeout()
     from gateway.status import get_running_pid
 
@@ -4328,6 +4327,9 @@ def launchd_restart():
             print("✓ Service restart requested")
             _clear_launchd_unsupported_marker()
             return
+        # Resolved only past the self-restart, which needs no launchctl: an
+        # unresolved domain costs up to three launchctl probes.
+        target = f"{_launchd_domain()}/{label}"
         if pid is not None:
             # Announce the drain BEFORE waiting on it. This wait can run for
             # the full drain budget (180s by default) while the old gateway
@@ -4363,6 +4365,7 @@ def launchd_restart():
             raise
         # Job not loaded — bootstrap and start fresh
         print("↻ launchd job was unloaded; reloading")
+        target = f"{_launchd_domain()}/{label}"
         plist_path = get_launchd_plist_path()
         try:
             # Restart is the one path where the job is almost always still
