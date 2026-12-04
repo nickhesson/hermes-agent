@@ -221,6 +221,19 @@ def _is_termux_fast_version_argv(argv: list[str]) -> bool:
     return argv in (["--version"], ["-V"], ["version"])
 
 
+def _needs_no_external_secrets(argv: list[str]) -> bool:
+    """True for commands that only read local files and print.
+
+    Bare version and help requests, and ``hermes autonomy ...``, which reads
+    the profile's kanban.db and cron/jobs.json and writes local artifacts.
+    None of them calls a provider, so none needs a vault round-trip.  Only
+    the first token counts: ``hermes chat autonomy`` is a chat.
+    """
+    if _is_termux_fast_version_argv(argv) or argv in (["-h"], ["--help"]):
+        return True
+    return bool(argv) and argv[0] == "autonomy"
+
+
 def _read_openai_version_fast() -> str | None:
     """Read OpenAI SDK version without importing ``importlib.metadata``."""
     for base in sys.path:
@@ -553,14 +566,14 @@ _apply_profile_override()
 from hermes_cli.config import get_hermes_home
 from hermes_cli.env_loader import load_hermes_dotenv
 
-# A bare version request only prints local facts, so it must not open the
-# external secret sources: each one is a vault round-trip (seconds when the
-# 1Password/Bitwarden cache is cold) and counts against service-account rate
-# limits.  Checked after _apply_profile_override() stripped `-p <name>`.
-_VERSION_ONLY_ARGV = _is_termux_fast_version_argv(sys.argv[1:])
+# Version, help and autonomy requests only read local facts, so they must not
+# open the external secret sources: each one is a vault round-trip (about 12s
+# against 1Password here) that counts against service-account rate limits and
+# puts every secret into a process that does not use them.  Checked after
+# _apply_profile_override() stripped `-p <name>`.
 load_hermes_dotenv(
     project_env=PROJECT_ROOT / ".env",
-    apply_external_secrets=not _VERSION_ONLY_ARGV,
+    apply_external_secrets=not _needs_no_external_secrets(sys.argv[1:]),
 )
 
 # Bridge security.redact_secrets from config.yaml → HERMES_REDACT_SECRETS env

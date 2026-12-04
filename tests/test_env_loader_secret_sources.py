@@ -325,7 +325,19 @@ def test_load_without_external_secrets_skips_sources_but_loads_dotenv(tmp_path, 
     assert env_loader.get_secret_source("ANTHROPIC_API_KEY") == "bitwarden"
 
 
-@pytest.mark.parametrize("argv", [["--version"], ["-V"], ["version"]])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--version"],
+        ["-V"],
+        ["version"],
+        ["--help"],
+        ["-h"],
+        ["autonomy", "--help"],
+        ["autonomy", "snapshot", "--profile", "nick-core-native", "--output-dir", "/tmp/x"],
+        ["-p", "default", "autonomy", "runner"],
+    ],
+)
 def test_main_import_for_version_request_does_not_open_secret_sources(
     tmp_path, monkeypatch, argv
 ):
@@ -355,8 +367,13 @@ def test_main_import_for_version_request_does_not_open_secret_sources(
     assert env_loader.get_secret_source("ANTHROPIC_API_KEY") is None
 
 
-def test_main_import_for_other_commands_still_opens_secret_sources(tmp_path, monkeypatch):
-    """Control for the version test above: a normal command still pulls."""
+@pytest.mark.parametrize(
+    "argv",
+    [["status"], ["chat", "autonomy"], ["chat", "--help", "-q", "hi"], ["cron", "list"]],
+)
+def test_main_import_for_other_commands_still_opens_secret_sources(tmp_path, monkeypatch, argv):
+    """Control for the test above: other commands still pull, even when
+    ``autonomy`` or ``--help`` appears later in argv."""
 
     import importlib
 
@@ -367,7 +384,7 @@ def test_main_import_for_other_commands_still_opens_secret_sources(tmp_path, mon
         return {"ANTHROPIC_API_KEY": "sk-ant-test"}, []
 
     _write_bitwarden_home(tmp_path, monkeypatch, _counting_fetch)
-    monkeypatch.setattr(sys, "argv", ["hermes", "status"])
+    monkeypatch.setattr(sys, "argv", ["hermes", *argv])
 
     sys.modules.pop("hermes_cli.main", None)
     try:
