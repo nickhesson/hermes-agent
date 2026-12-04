@@ -25,6 +25,20 @@ def _reset_signal_scheduler():
     yield
     _reset_scheduler()
 
+
+@pytest.fixture(autouse=True)
+def _reset_discord_forum_probe_cache():
+    """Empty the process-wide Discord forum-probe cache around each test.
+
+    Tests share channel ids such as ``ch1``.  pytest-randomly shuffles their
+    order, so a channel one test probed (and cached) would otherwise make a
+    later test skip the probe it asserts on.
+    """
+    from plugins.platforms.discord import adapter as discord_adapter
+    discord_adapter._DISCORD_CHANNEL_TYPE_PROBE_CACHE.clear()
+    yield
+    discord_adapter._DISCORD_CHANNEL_TYPE_PROBE_CACHE.clear()
+
 from gateway.config import Platform
 from tools.send_message_tool import (
     _is_telegram_thread_not_found,
@@ -2450,10 +2464,6 @@ class TestSendDiscordForumMedia:
 
 class TestForumProbeCache:
     """_DISCORD_CHANNEL_TYPE_PROBE_CACHE memoizes forum detection results."""
-
-    def setup_method(self):
-        from plugins.platforms.discord import adapter as discord_adapter
-        discord_adapter._DISCORD_CHANNEL_TYPE_PROBE_CACHE.clear()
 
     def test_cache_round_trip(self):
         assert _probe_is_forum_cached("xyz") is None
