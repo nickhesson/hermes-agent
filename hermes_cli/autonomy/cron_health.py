@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from hermes_cli.autonomy.models import AutonomyLane, JobHealth
+from hermes_cli.autonomy.sanitizer import redact_text
 
 
 _SENSITIVE_WORDS = {
@@ -42,6 +43,11 @@ _CONFIG_DELIVERY_ERROR_MARKERS = (
     "[blocked_config]",
 )
 _DELIVERY_REASON_MAX_CHARS = 160
+_ERROR_SUMMARY_MAX_CHARS = 200
+# Lines in a failed script's output that say nothing about the failure:
+# stream labels, and the heavy-job queue's admission chatter.
+_ERROR_LABEL_LINES = {"stdout:", "stderr:"}
+_ERROR_NOISE_PREFIXES = ("resource-run:",)
 
 
 def jobs_file_for_profile(profile_path: str | Path) -> Path:
@@ -138,6 +144,25 @@ def config_delivery_reason(error: object) -> str | None:
     return line
 
 
+def error_summary(error: object) -> str | None:
+    """Return why the last run failed as one short, redacted line, else None."""
+    if not isinstance(error, str):
+        return None
+    parts: list[str] = []
+    for raw in (redact_text(error) or "").splitlines():
+        line = " ".join(raw.replace("**", "").split()).rstrip(";").strip()
+        folded = line.casefold()
+        if not line or folded in _ERROR_LABEL_LINES or folded.startswith(_ERROR_NOISE_PREFIXES):
+            continue
+        parts.append(line)
+    if not parts:
+        return None
+    summary = "; ".join(parts)
+    if len(summary) > _ERROR_SUMMARY_MAX_CHARS:
+        summary = summary[: _ERROR_SUMMARY_MAX_CHARS - 3].rstrip() + "..."
+    return summary
+
+
 def _display_name(job: dict[str, Any], job_id: str) -> str:
     raw = str(job.get("name") or job.get("prompt") or job_id).strip() or job_id
     return f"{raw[:77]}..." if len(raw) > 80 else raw
@@ -176,6 +201,7 @@ def job_health_from_record(job: dict[str, Any]) -> JobHealth:
         hygiene_status=hygiene,
         notes=notes,
         failure_streak=streak,
+        last_error=error_summary(job.get("last_error")) if hygiene == "last_run_failed" else None,
     )
 
 

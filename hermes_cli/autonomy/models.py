@@ -174,6 +174,8 @@ class JobHealth:
     notes: str | None = None
     # Consecutive failed runs, as the scheduler records it in jobs.json.
     failure_streak: int = 0
+    # Why the last run failed: one redacted, bounded line, or None.
+    last_error: str | None = None
     observed_at: str = field(default_factory=utcnow_iso)
     id: int | None = None
 

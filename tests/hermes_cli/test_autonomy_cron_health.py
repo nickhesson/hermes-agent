@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from hermes_cli.autonomy.cron_health import config_delivery_reason, job_health_from_record
+from hermes_cli.autonomy.cron_health import config_delivery_reason, error_summary, job_health_from_record
 from hermes_cli.autonomy.models import AutonomyLane
 
 
@@ -177,3 +177,50 @@ def test_cron_signal_escalates_misconfigured_delivery():
 
     assert misconfigured.severity == "error"
     assert transient.severity == "warning"
+
+
+# ── last_error: why the last run failed ──────────────────────────────────────
+
+
+def test_error_summary_drops_stream_labels_and_queue_chatter():
+    raw = (
+        "Script exited with code 1\n"
+        "stdout:\n"
+        "resource-run: waiting: normal memory/load (settling)\n"
+        "resource-run: admitted python3\n"
+        "Hermes security coverage: findings; registry pairs checked: 221\n"
+        "Report: /tmp/security-scan/latest.md\n"
+    )
+
+    assert error_summary(raw) == (
+        "Script exited with code 1; Hermes security coverage: findings; registry pairs checked: 221; "
+        "Report: /tmp/security-scan/latest.md"
+    )
+
+
+def test_error_summary_redacts_secrets_and_markdown():
+    summary = error_summary("**Pull failed.** upstream said api_key=abc123SECRETvalue456 was rejected")
+
+    assert summary == "Pull failed. upstream said [REDACTED] was rejected"
+
+
+def test_error_summary_is_bounded():
+    summary = error_summary("x" * 500)
+
+    assert len(summary) == 200
+    assert summary.endswith("...")
+
+
+@pytest.mark.parametrize("raw", [None, "", 7, "stdout:\nresource-run: admitted python3\n"])
+def test_error_summary_returns_none_without_a_reason(raw):
+    assert error_summary(raw) is None
+
+
+def test_cron_health_keeps_last_error_only_for_failed_runs():
+    failed = job_health_from_record(_failed_job(last_error="Script exited with code 2\nstderr:\nroute not ready"))
+    paused = job_health_from_record(_failed_job(enabled=False, last_error="route not ready"))
+    healthy = job_health_from_record(_failed_job(last_status="ok", last_error="route not ready"))
+
+    assert failed.last_error == "Script exited with code 2; route not ready"
+    assert paused.last_error is None
+    assert healthy.last_error is None

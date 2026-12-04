@@ -1076,3 +1076,53 @@ def test_delivery_group_card_passes_the_executive_contract():
     assert validate_executive_inbox_contract(views) == []
     (card,) = views["executive_view"]["primary_cards"]
     assert card.title.startswith("Cron hygiene: 3 jobs cannot deliver their output")
+
+
+# ── last_error on failed cron cards ──────────────────────────────────────────
+
+
+def _failing_cron_with_error(error: str | None, streak: int = 8) -> JobHealth:
+    from hermes_cli.autonomy.cron_health import job_health_from_record
+
+    return job_health_from_record(
+        {
+            "id": "job_err",
+            "name": "Nightly catalog refresh",
+            "enabled": True,
+            "last_status": "error",
+            "failure_streak": streak,
+            "last_error": error,
+        }
+    )
+
+
+def test_failed_cron_card_quotes_the_last_error():
+    item = item_from_job_health(_failing_cron_with_error("Script exited with code 1\nstdout:\nhost tracklist pull failed"))
+
+    assert item.why_it_matters == (
+        "This job failed its last 8 runs in a row, so it is not doing its work. "
+        "Last error: Script exited with code 1; host tracklist pull failed"
+    )
+
+
+def test_last_error_does_not_move_rank_or_concern():
+    # Words that would match the hermes-runtime concern heuristic and the
+    # high-impact scoring terms if they were scored.
+    noisy = item_from_job_health(_failing_cron_with_error("hermes runtime python source repair failed for kvs payment"))
+    plain = item_from_job_health(_failing_cron_with_error(None))
+
+    assert "Last error: hermes runtime" in noisy.why_it_matters
+    assert plain.why_it_matters == "This job failed its last 8 runs in a row, so it is not doing its work."
+    assert noisy.roi_score == plain.roi_score
+    assert noisy.priority_tier == plain.priority_tier
+    assert noisy.concern_key == plain.concern_key == "cron-job-err"
+
+
+@pytest.mark.parametrize(
+    "error",
+    ["worker pid 4242 exited", "result was not recorded", "see raw status dump", "process text truncated"],
+)
+def test_last_error_with_banned_copy_is_left_off_the_card(error):
+    item = item_from_job_health(_failing_cron_with_error(error))
+
+    assert item.why_it_matters == "This job failed its last 8 runs in a row, so it is not doing its work."

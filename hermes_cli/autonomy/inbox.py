@@ -1115,6 +1115,19 @@ def _job_instruction(job: JobHealth) -> tuple[str | None, str, str, str]:
     )
 
 
+# Phrases the snapshot's acceptance checks reject anywhere in its output, on
+# top of the top-card copy rules.  An error quoting one is left off the card.
+_ACCEPTANCE_BANNED_PHRASES = ("raw status", "process text", "machine health detail", "/opt/data")
+
+
+def _card_safe_error(error: str | None) -> str | None:
+    if not error or _has_banned_top_card_copy(error):
+        return None
+    if _contains_any(error.casefold(), _ACCEPTANCE_BANNED_PHRASES):
+        return None
+    return error
+
+
 def item_from_job_health(job: JobHealth) -> NickInboxItem | None:
     if job.hygiene_status == "healthy":
         return None
@@ -1158,7 +1171,7 @@ def item_from_job_health(job: JobHealth) -> NickInboxItem | None:
         failures = REPEATED_FAILURE_STREAK if delivery_reason else 1
     else:
         failures = 0
-    return _finalize_item(
+    item = _finalize_item(
         item,
         text=text,
         failures=failures,
@@ -1166,6 +1179,12 @@ def item_from_job_health(job: JobHealth) -> NickInboxItem | None:
         source={"last_run_at": job.last_run_at},
         identity=f"cron:{job.job_id}:{job.name}",
     )
+    # Quote the failure after scoring and clustering, so arbitrary error text
+    # cannot move the card's rank or fold it into an unrelated concern.
+    error = _card_safe_error(job.last_error) if job.hygiene_status == "last_run_failed" else None
+    if error:
+        item.why_it_matters = f"{item.why_it_matters} Last error: {error}"
+    return item
 
 
 # Job names listed on a combined delivery card before it says "and N more".
