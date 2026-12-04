@@ -367,7 +367,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 # Falls back to ~/.hermes/active_profile for sticky default.
 # ---------------------------------------------------------------------------
 # `hermes autonomy` subcommands; each takes its own --profile.
-_AUTONOMY_SUBCOMMANDS = ("snapshot", "runner")
+_AUTONOMY_SUBCOMMANDS = ("snapshot", "runner", "cron-triage")
 
 
 def _apply_profile_override() -> None:

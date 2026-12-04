@@ -452,7 +452,32 @@ def add_parser(subparsers: argparse._SubParsersAction, *, cmd_autonomy: Callable
         choices=[1],
         help="Selected candidate count (1 is the only supported value)",
     )
+
+    triage = autonomy_sub.add_parser(
+        "cron-triage",
+        help="Group failing cron jobs by shared cause (read-only)",
+        description=(
+            "Read the profile's cron/jobs.json and config.yaml, group the enabled "
+            "jobs that are failing or cannot deliver by the cause they share, and "
+            "list platforms the config turns off that enabled jobs still depend on. "
+            "Writes nothing."
+        ),
+    )
+    triage.add_argument("--profile", required=True, help="Profile name, e.g. nick-core-native")
+    triage.add_argument("--json", dest="as_json", action="store_true", help="Print JSON instead of text")
     parser.set_defaults(func=_dispatch)
+
+
+def _cmd_cron_triage(args: argparse.Namespace) -> int:
+    from hermes_cli.autonomy.cron_triage import render_triage_text, triage_profile
+
+    profile_name = str(args.profile)
+    report = triage_profile(_resolve_profile_path(profile_name))
+    if args.as_json:
+        print(json.dumps({"profile": profile_name, **report}, indent=2, sort_keys=True))
+    else:
+        print(render_triage_text(report, profile_name=profile_name), end="")
+    return 0
 
 
 def _cmd_runner(args: argparse.Namespace) -> int:
@@ -497,8 +522,10 @@ def cmd_autonomy(args: argparse.Namespace) -> int:
     command = getattr(args, "autonomy_command", None)
     if command == "runner":
         return _cmd_runner(args)
+    if command == "cron-triage":
+        return _cmd_cron_triage(args)
     if command != "snapshot":
-        raise SystemExit("usage: hermes autonomy {snapshot,runner} --profile <profile-name>")
+        raise SystemExit("usage: hermes autonomy {snapshot,runner,cron-triage} --profile <profile-name>")
 
     from hermes_cli.autonomy.snapshot import run_snapshot
 

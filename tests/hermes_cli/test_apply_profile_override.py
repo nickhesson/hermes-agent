@@ -207,6 +207,7 @@ class TestApplyProfileOverrideHermesHomeGuard:
             ["snapshot"],
             ["runner", "candidates"],
             ["runner", "dry-run"],
+            ["cron-triage"],
         ],
     )
     def test_autonomy_subcommand_profile_flag_is_not_consumed(self, tmp_path, monkeypatch, subcommand):
