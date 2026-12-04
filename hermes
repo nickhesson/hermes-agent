@@ -6,6 +6,53 @@ This wrapper should behave like the installed `hermes` command, including
 subcommands such as `gateway`, `cron`, and `doctor`.
 """
 
+import os
+import sys
+
+# Core runtime dependencies every command imports.  If the interpreter that
+# `/usr/bin/env python3` picked cannot find them, it is not a Hermes
+# environment and `from hermes_cli.main import main` would only crash.
+_CORE_DEPENDENCIES = ("yaml", "dotenv")
+
+
+def _checkout_venv_python():
+    """Return the checkout's own venv interpreter, or None.
+
+    None when there is no venv beside this file (nix store copies, Docker
+    images), on non-POSIX platforms, or when we are already running it, so
+    a venv that is itself missing dependencies cannot exec-loop.
+    """
+    if os.name != "posix":
+        return None
+    here = os.path.dirname(os.path.realpath(__file__))
+    current_prefix = os.path.realpath(sys.prefix)
+    for name in (".venv", "venv"):
+        venv_dir = os.path.join(here, name)
+        python = os.path.join(venv_dir, "bin", "python")
+        if not (os.path.isfile(python) and os.access(python, os.X_OK)):
+            continue
+        if os.path.realpath(venv_dir) == current_prefix:
+            return None
+        return python
+    return None
+
+
+def _missing_core_dependencies():
+    from importlib.util import find_spec
+
+    return any(find_spec(name) is None for name in _CORE_DEPENDENCIES)
+
+
 if __name__ == "__main__":
+    # `./hermes` from a source checkout outside an activated venv used to die
+    # with ModuleNotFoundError: No module named 'yaml'.  Re-run it under the
+    # checkout's venv instead, so it behaves like the installed command.
+    venv_python = _checkout_venv_python()
+    if venv_python and _missing_core_dependencies():
+        os.execv(
+            venv_python,
+            [venv_python, os.path.realpath(__file__), *sys.argv[1:]],
+        )
+
     from hermes_cli.main import main
     main()
