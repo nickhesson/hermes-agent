@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 
 
 def _run_apply_profile_override(
@@ -198,6 +200,46 @@ class TestApplyProfileOverrideHermesHomeGuard:
 
         assert os.environ.get("HERMES_HOME") is None
         assert sys.argv == argv
+
+    @pytest.mark.parametrize(
+        "subcommand",
+        [
+            ["snapshot"],
+            ["runner", "candidates"],
+            ["runner", "dry-run"],
+        ],
+    )
+    def test_autonomy_subcommand_profile_flag_is_not_consumed(self, tmp_path, monkeypatch, subcommand):
+        """Each `hermes autonomy` subcommand takes its own required --profile.
+
+        The pre-parser used to exempt only `snapshot`, so `autonomy runner
+        candidates --profile X` lost its flag and argparse rejected it.
+        """
+        (tmp_path / ".hermes").mkdir(parents=True, exist_ok=True)
+        argv = ["hermes", "autonomy", *subcommand, "--profile", "nick-core-native"]
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        monkeypatch.delenv("HERMES_HOME", raising=False)
+        monkeypatch.setattr(sys, "argv", list(argv))
+
+        from hermes_cli.main import _apply_profile_override
+        _apply_profile_override()
+
+        assert os.environ.get("HERMES_HOME") is None
+        assert sys.argv == argv
+
+    def test_profile_after_a_chat_that_mentions_autonomy_is_consumed(self, tmp_path, monkeypatch):
+        """Only `autonomy <subcommand>` keeps --profile; a chat query does not."""
+        result = _run_apply_profile_override(
+            tmp_path,
+            monkeypatch,
+            hermes_home=None,
+            active_profile="coder",
+            argv=["hermes", "chat", "-q", "autonomy", "-p", "coder"],
+        )
+
+        assert result is not None
+        assert result.endswith("coder")
+        assert sys.argv == ["hermes", "chat", "-q", "autonomy"]
 
     def test_profile_after_chat_subcommand_is_still_consumed(self, tmp_path, monkeypatch):
         """Profile flags historically work after normal Hermes subcommands."""

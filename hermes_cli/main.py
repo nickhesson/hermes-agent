@@ -366,6 +366,10 @@ sys.path.insert(0, str(PROJECT_ROOT))
 # The flag is stripped from sys.argv so argparse never sees it.
 # Falls back to ~/.hermes/active_profile for sticky default.
 # ---------------------------------------------------------------------------
+# `hermes autonomy` subcommands; each takes its own --profile.
+_AUTONOMY_SUBCOMMANDS = ("snapshot", "runner")
+
+
 def _apply_profile_override() -> None:
     """Pre-parse --profile/-p and set HERMES_HOME before imports."""
     argv = sys.argv[1:]
@@ -387,19 +391,20 @@ def _apply_profile_override() -> None:
             return False
         return True
 
-    def _inside_autonomy_snapshot_args(index: int) -> bool:
-        """True when --profile belongs to `hermes autonomy snapshot`.
+    def _inside_autonomy_args(index: int) -> bool:
+        """True when --profile belongs to a `hermes autonomy <subcommand>`.
 
-        The autonomy snapshot command intentionally has its own required
-        --profile option because it reads that profile's kanban.db but must not
-        route the whole Hermes runtime into the live profile.
+        Every autonomy subcommand has its own required --profile option: it
+        reads that profile's kanban.db or cron jobs, but must not route the
+        whole Hermes runtime into the live profile.  Only snapshot used to be
+        exempt, so `autonomy runner ... --profile X` lost its flag here and
+        argparse rejected it.
         """
         try:
             autonomy_index = argv.index("autonomy", 0, index)
-            argv.index("snapshot", autonomy_index + 1, index)
         except ValueError:
             return False
-        return True
+        return autonomy_index + 1 < index and argv[autonomy_index + 1] in _AUTONOMY_SUBCOMMANDS
 
     def _resolve_sudo_user_profile_env(name: str) -> str | None:
         """Resolve `sudo hermes -p <name>` against the invoking user's home.
@@ -452,10 +457,10 @@ def _apply_profile_override() -> None:
             break
         if arg == "--args" and _inside_mcp_add_args(i):
             break
-        if arg in {"--profile", "-p"} and i + 1 < len(argv) and _inside_autonomy_snapshot_args(i):
+        if arg in {"--profile", "-p"} and i + 1 < len(argv) and _inside_autonomy_args(i):
             i += 2
             continue
-        if arg.startswith("--profile=") and _inside_autonomy_snapshot_args(i):
+        if arg.startswith("--profile=") and _inside_autonomy_args(i):
             i += 1
             continue
         if arg in {"--profile", "-p"} and i + 1 < len(argv):
