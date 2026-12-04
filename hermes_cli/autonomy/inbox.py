@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from hermes_cli.autonomy.cron_health import REPEATED_FAILURE_STREAK
 from hermes_cli.autonomy.models import AutonomyLane, AutonomyPacket, JobHealth, NickInboxItem, PacketType, enum_value, to_jsonable
 from hermes_cli.autonomy.sanitizer import LEGACY_PATH_REDACTION, redact_text
 from hermes_cli.autonomy.scoring import compute_roi_score, should_research_first
@@ -1085,6 +1086,13 @@ def _job_instruction(job: JobHealth) -> tuple[str | None, str, str, str]:
             "Delivery route is broken; Hermes can draft a proposal but must not mutate cron without approval.",
             "Ready to Review",
         )
+    if job.hygiene_status == "last_run_failed" and job.failure_streak >= REPEATED_FAILURE_STREAK:
+        return (
+            "Decide whether to repair, pause, or retire this job; its recent runs all failed.",
+            "review cron hygiene card",
+            "Repeated cron failures; repair, pause, or retirement needs review before any cron mutation.",
+            "Ready to Review",
+        )
     if job.hygiene_status == "last_run_failed":
         return (
             "Review the last cron failure and choose keep paused, revise, or defer repair.",
@@ -1108,10 +1116,15 @@ def item_from_job_health(job: JobHealth) -> NickInboxItem | None:
     lane = job.lane or AutonomyLane.APPROVAL_CARD
     if bucket != "Safe to Continue Autonomously" and enum_value(lane) == AutonomyLane.AUTO_CONTINUE.value:
         lane = AutonomyLane.APPROVAL_CARD if bucket == "Ready to Review" else AutonomyLane.AUTO_CONTINUE
+    repeated = job.hygiene_status == "last_run_failed" and job.failure_streak >= REPEATED_FAILURE_STREAK
+    if repeated:
+        why = f"This job failed its last {job.failure_streak} runs in a row, so it is not doing its work."
+    else:
+        why = "Cron failures can create stale or noisy autonomy signals."
     item = NickInboxItem(
         bucket=bucket,
         title=redact_text(f"Cron hygiene: {job.name}") or "Cron hygiene",
-        why_it_matters="Cron failures can create stale or noisy autonomy signals.",
+        why_it_matters=why,
         hermes_already_did=redact_text(job.notes),
         nick_needs_to_do=redact_text(nick_action),
         estimated_nick_minutes=3 if bucket == "Optional Cleanup" else 8,
@@ -1122,10 +1135,19 @@ def item_from_job_health(job: JobHealth) -> NickInboxItem | None:
         safety_notes=safety_note,
         linked_task_id=f"cron:{job.job_id}",
     )
+    # Rank by the scheduler's real consecutive-failure count, capped at 3 like
+    # failure-reflection packets: a job that failed for months should rise
+    # above one-off blips, not swamp every other card.
+    if job.hygiene_status == "last_run_failed":
+        failures = min(max(job.failure_streak, 1), REPEATED_FAILURE_STREAK)
+    elif job.hygiene_status == "delivery_error":
+        failures = 1
+    else:
+        failures = 0
     return _finalize_item(
         item,
         text=text,
-        failures=1 if job.hygiene_status in {"delivery_error", "last_run_failed"} else 0,
+        failures=failures,
         blocked=False,
         source={"last_run_at": job.last_run_at},
         identity=f"cron:{job.job_id}:{job.name}",

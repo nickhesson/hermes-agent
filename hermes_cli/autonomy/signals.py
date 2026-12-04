@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, is_dataclass
 
 from hermes_cli.autonomy.models import AutonomySignal, JobHealth
+from hermes_cli.autonomy.cron_health import REPEATED_FAILURE_STREAK
 from hermes_cli.autonomy.sanitizer import SAFE_JOB_KEYS, SAFE_TASK_KEYS, redact_payload, redact_text
 
 def _safe_job_payload(job: JobHealth) -> dict:
@@ -39,7 +40,7 @@ def signal_from_job_health(job: JobHealth) -> AutonomySignal | None:
         signal_type="cron_hygiene",
         title=redact_text(f"Cron hygiene: {job.name}") or "Cron hygiene",
         body=redact_text(job.notes or job.last_delivery_error or job.last_status),
-        severity="warning",
+        severity="error" if job.failure_streak >= REPEATED_FAILURE_STREAK else "warning",
         confidence=0.75,
         raw_json=_safe_job_payload(job),
     )

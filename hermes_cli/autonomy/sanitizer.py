@@ -26,7 +26,7 @@ SAFE_TASK_KEYS = {
 }
 SAFE_JOB_KEYS = {
     "job_id", "name", "enabled", "state", "schedule", "deliver", "last_run_at",
-    "last_status", "lane", "sensitivity", "hygiene_status", "observed_at",
+    "last_status", "lane", "sensitivity", "hygiene_status", "failure_streak", "observed_at",
 }
 
 def redact_text(value: Any) -> str | None:

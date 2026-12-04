@@ -28,6 +28,9 @@ _SENSITIVE_WORDS = {
 _SUCCESS_STATUSES = {"ok", "success", "succeeded", "pass", "passed", "complete", "completed"}
 _IN_PROGRESS_STATUSES = {"pending", "queued", "scheduled", "running", "started", "in_progress", "in-progress"}
 _FAILURE_STATUSES = {"fail", "failed", "failure", "error", "errored", "timeout", "timed_out", "cancelled", "canceled"}
+# A job that failed this many runs in a row is broken, not flaky.  Matches the
+# kanban signal threshold (3 consecutive failures -> error severity).
+REPEATED_FAILURE_STREAK = 3
 
 
 def jobs_file_for_profile(profile_path: str | Path) -> Path:
@@ -92,6 +95,21 @@ def _hygiene_status(job: dict[str, Any]) -> str:
     return "healthy"
 
 
+def _failure_streak(job: dict[str, Any]) -> int:
+    """Consecutive failed runs from the scheduler's ``failure_streak`` field.
+
+    Older schedulers do not write it; anything missing or malformed is 0.
+    """
+    value = job.get("failure_streak")
+    if isinstance(value, bool):
+        return 0
+    try:
+        streak = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, streak)
+
+
 def _display_name(job: dict[str, Any], job_id: str) -> str:
     raw = str(job.get("name") or job.get("prompt") or job_id).strip() or job_id
     return f"{raw[:77]}..." if len(raw) > 80 else raw
@@ -105,9 +123,14 @@ def job_health_from_record(job: dict[str, Any]) -> JobHealth:
     lane = AutonomyLane.APPROVAL_CARD if sensitivity in {"business", "physical", "runtime", "production"} else AutonomyLane.AUTO_CONTINUE
     if hygiene in {"delivery_error", "last_run_failed"}:
         lane = AutonomyLane.APPROVAL_CARD
+    streak = _failure_streak(job) if hygiene == "last_run_failed" else 0
     notes = None
     if hygiene != "healthy":
         notes = f"Cron hygiene status: {hygiene}"
+        if streak >= REPEATED_FAILURE_STREAK:
+            notes += f"; repeated failure: the last {streak} runs failed"
+        elif streak >= 2:
+            notes += f"; the last {streak} runs failed"
     return JobHealth(
         job_id=job_id,
         name=name,
@@ -122,6 +145,7 @@ def job_health_from_record(job: dict[str, Any]) -> JobHealth:
         sensitivity=sensitivity,
         hygiene_status=hygiene,
         notes=notes,
+        failure_streak=streak,
     )
 
 

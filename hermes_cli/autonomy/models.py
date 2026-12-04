@@ -172,6 +172,8 @@ class JobHealth:
     sensitivity: str | None = None
     hygiene_status: str = "unknown"
     notes: str | None = None
+    # Consecutive failed runs, as the scheduler records it in jobs.json.
+    failure_streak: int = 0
     observed_at: str = field(default_factory=utcnow_iso)
     id: int | None = None
 

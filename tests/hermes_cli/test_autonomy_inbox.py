@@ -947,3 +947,39 @@ def test_links_under_symlinked_allowed_root_render_as_available(tmp_path, monkey
     markdown = render_nick_inbox_markdown([item])
 
     assert f"workspace={item.linked_workspace_path}" in markdown
+
+
+def _failing_cron(streak: int) -> JobHealth:
+    from hermes_cli.autonomy.cron_health import job_health_from_record
+
+    return job_health_from_record(
+        {
+            "id": f"job_streak_{streak}",
+            "name": "Nightly catalog refresh",
+            "enabled": True,
+            "last_status": "error",
+            "failure_streak": streak,
+        }
+    )
+
+
+def test_repeatedly_failing_cron_job_outranks_a_one_off_failure():
+    one_off = item_from_job_health(_failing_cron(1))
+    broken = item_from_job_health(_failing_cron(8))
+
+    assert broken.roi_score > one_off.roi_score
+    assert broken.why_it_matters == "This job failed its last 8 runs in a row, so it is not doing its work."
+    assert broken.nick_needs_to_do.startswith("Decide whether to repair, pause, or retire this job")
+    assert one_off.why_it_matters == "Cron failures can create stale or noisy autonomy signals."
+    # Still a review card: deciding is Nick's, mutating cron needs approval.
+    assert broken.bucket == "Ready to Review"
+    assert broken.constraints == "Approval required before cron mutation."
+
+
+def test_cron_failure_streak_weight_is_capped():
+    """A job that failed for months must not swamp every other card."""
+    three = item_from_job_health(_failing_cron(3))
+    thousands = item_from_job_health(_failing_cron(4102))
+
+    assert thousands.roi_score == pytest.approx(three.roi_score, abs=1.0)
+    assert thousands.why_it_matters == "This job failed its last 4102 runs in a row, so it is not doing its work."

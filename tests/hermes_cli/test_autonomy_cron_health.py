@@ -55,3 +55,58 @@ def test_cron_health_keeps_sensitive_jobs_approval_gated_even_when_healthy():
     assert health.hygiene_status == "healthy"
     assert health.sensitivity == "business"
     assert health.lane == AutonomyLane.APPROVAL_CARD
+
+
+# ── failure_streak: consecutive failed runs recorded by the scheduler ──────
+
+import pytest
+
+from hermes_cli.autonomy.cron_health import REPEATED_FAILURE_STREAK
+from hermes_cli.autonomy.signals import signal_from_job_health
+
+
+def _failed_job(**extra):
+    record = {"id": "job_x", "name": "Routine local watcher", "enabled": True, "last_status": "error"}
+    record.update(extra)
+    return record
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(None, 0), (0, 0), (1, 1), (8, 8), ("12", 12), (-4, 0), ("n/a", 0), (True, 0), ([3], 0)],
+)
+def test_cron_health_reads_failure_streak_defensively(raw, expected):
+    record = _failed_job() if raw is None else _failed_job(failure_streak=raw)
+
+    assert job_health_from_record(record).failure_streak == expected
+
+
+def test_cron_health_notes_say_how_many_runs_failed():
+    one = job_health_from_record(_failed_job(failure_streak=1))
+    two = job_health_from_record(_failed_job(failure_streak=2))
+    many = job_health_from_record(_failed_job(failure_streak=1559))
+
+    assert one.notes == "Cron hygiene status: last_run_failed"
+    assert two.notes == "Cron hygiene status: last_run_failed; the last 2 runs failed"
+    assert many.notes == (
+        "Cron hygiene status: last_run_failed; repeated failure: the last 1559 runs failed"
+    )
+
+
+def test_cron_health_ignores_streak_on_paused_and_healthy_jobs():
+    paused = job_health_from_record(_failed_job(enabled=False, failure_streak=40))
+    healthy = job_health_from_record(_failed_job(last_status="ok", failure_streak=40))
+
+    assert paused.hygiene_status == "paused"
+    assert paused.failure_streak == 0
+    assert healthy.hygiene_status == "healthy"
+    assert healthy.failure_streak == 0
+
+
+def test_cron_signal_escalates_repeated_failures_like_kanban_tasks():
+    flaky = signal_from_job_health(job_health_from_record(_failed_job(failure_streak=REPEATED_FAILURE_STREAK - 1)))
+    broken = signal_from_job_health(job_health_from_record(_failed_job(failure_streak=REPEATED_FAILURE_STREAK)))
+
+    assert flaky.severity == "warning"
+    assert broken.severity == "error"
+    assert broken.raw_json["failure_streak"] == REPEATED_FAILURE_STREAK
