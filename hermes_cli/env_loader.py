@@ -221,6 +221,7 @@ def load_hermes_dotenv(
     *,
     hermes_home: str | os.PathLike | None = None,
     project_env: str | os.PathLike | None = None,
+    apply_external_secrets: bool = True,
 ) -> list[Path]:
     """Load Hermes environment files with user config taking precedence.
 
@@ -229,6 +230,12 @@ def load_hermes_dotenv(
     - project `.env` acts as a dev fallback and only fills missing values when
       the user env exists.
     - if no user env exists, the project `.env` also overrides stale shell vars.
+
+    ``apply_external_secrets=False`` loads the .env files but skips the
+    external secret sources (1Password, Bitwarden, ...).  Use it for commands
+    that never need a credential, such as ``hermes --version``.  The home is
+    not marked as applied, so a later full load in the same process still
+    pulls the secrets.
     """
     loaded: list[Path] = []
 
@@ -264,7 +271,8 @@ def load_hermes_dotenv(
         _load_dotenv_with_fallback(project_env_path, override=not loaded)
         loaded.append(project_env_path)
 
-    _apply_external_secret_sources(home_path)
+    if apply_external_secrets:
+        _apply_external_secret_sources(home_path)
     _apply_managed_env()
 
     return loaded

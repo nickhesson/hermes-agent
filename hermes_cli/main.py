@@ -553,7 +553,15 @@ _apply_profile_override()
 from hermes_cli.config import get_hermes_home
 from hermes_cli.env_loader import load_hermes_dotenv
 
-load_hermes_dotenv(project_env=PROJECT_ROOT / ".env")
+# A bare version request only prints local facts, so it must not open the
+# external secret sources: each one is a vault round-trip (seconds when the
+# 1Password/Bitwarden cache is cold) and counts against service-account rate
+# limits.  Checked after _apply_profile_override() stripped `-p <name>`.
+_VERSION_ONLY_ARGV = _is_termux_fast_version_argv(sys.argv[1:])
+load_hermes_dotenv(
+    project_env=PROJECT_ROOT / ".env",
+    apply_external_secrets=not _VERSION_ONLY_ARGV,
+)
 
 # Bridge security.redact_secrets from config.yaml → HERMES_REDACT_SECRETS env
 # var BEFORE hermes_logging imports agent.redact (which snapshots the flag at

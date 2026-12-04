@@ -274,3 +274,106 @@ def test_apply_external_secret_sources_bad_ttl_does_not_crash(tmp_path, monkeypa
 
     # Coerced to the 300s default rather than raising ValueError.
     assert captured["cache_ttl_seconds"] == 300
+
+
+def _write_bitwarden_home(tmp_path: Path, monkeypatch, fetch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("BWS_ACCESS_TOKEN", "0.test-token")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    (tmp_path / ".env").write_text("HERMES_TEST_DOTENV_MARKER=loaded\n", encoding="utf-8")
+    (tmp_path / "config.yaml").write_text(
+        "secrets:\n"
+        "  bitwarden:\n"
+        "    enabled: true\n"
+        "    project_id: test-project\n"
+        "    access_token_env: BWS_ACCESS_TOKEN\n",
+        encoding="utf-8",
+    )
+
+    import agent.secret_sources.bitwarden as bw_module
+    from agent.secret_sources import registry as reg_module
+
+    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: Path("/fake/bws"))
+    monkeypatch.setattr(bw_module, "fetch_bitwarden_secrets", fetch)
+    reg_module._reset_registry_for_tests()
+
+
+def test_load_without_external_secrets_skips_sources_but_loads_dotenv(tmp_path, monkeypatch):
+    """``apply_external_secrets=False`` reads .env but never calls a vault,
+    and leaves the home unmarked so a later full load still pulls."""
+
+    calls = {"n": 0}
+
+    def _fake_fetch(**_kwargs):
+        calls["n"] += 1
+        return {"ANTHROPIC_API_KEY": "sk-ant-test"}, []
+
+    _write_bitwarden_home(tmp_path, monkeypatch, _fake_fetch)
+    monkeypatch.delenv("HERMES_TEST_DOTENV_MARKER", raising=False)
+
+    env_loader.load_hermes_dotenv(hermes_home=tmp_path, apply_external_secrets=False)
+
+    assert calls["n"] == 0
+    assert env_loader.get_secret_source("ANTHROPIC_API_KEY") is None
+    import os
+
+    assert os.environ.get("HERMES_TEST_DOTENV_MARKER") == "loaded"
+
+    env_loader.load_hermes_dotenv(hermes_home=tmp_path)
+
+    assert calls["n"] == 1
+    assert env_loader.get_secret_source("ANTHROPIC_API_KEY") == "bitwarden"
+
+
+@pytest.mark.parametrize("argv", [["--version"], ["-V"], ["version"]])
+def test_main_import_for_version_request_does_not_open_secret_sources(
+    tmp_path, monkeypatch, argv
+):
+    """``hermes --version`` prints local facts only; importing the CLI for it
+    must not pull from an external vault."""
+
+    import importlib
+
+    # Count calls rather than raise: the loader swallows source errors by
+    # design, so an exception here would not fail the test.
+    calls = {"n": 0}
+
+    def _counting_fetch(**_kwargs):
+        calls["n"] += 1
+        return {"ANTHROPIC_API_KEY": "sk-ant-test"}, []
+
+    _write_bitwarden_home(tmp_path, monkeypatch, _counting_fetch)
+    monkeypatch.setattr(sys, "argv", ["hermes", *argv])
+
+    sys.modules.pop("hermes_cli.main", None)
+    try:
+        importlib.import_module("hermes_cli.main")
+    finally:
+        sys.modules.pop("hermes_cli.main", None)
+
+    assert calls["n"] == 0, "a version request pulled external secrets"
+    assert env_loader.get_secret_source("ANTHROPIC_API_KEY") is None
+
+
+def test_main_import_for_other_commands_still_opens_secret_sources(tmp_path, monkeypatch):
+    """Control for the version test above: a normal command still pulls."""
+
+    import importlib
+
+    calls = {"n": 0}
+
+    def _counting_fetch(**_kwargs):
+        calls["n"] += 1
+        return {"ANTHROPIC_API_KEY": "sk-ant-test"}, []
+
+    _write_bitwarden_home(tmp_path, monkeypatch, _counting_fetch)
+    monkeypatch.setattr(sys, "argv", ["hermes", "status"])
+
+    sys.modules.pop("hermes_cli.main", None)
+    try:
+        importlib.import_module("hermes_cli.main")
+    finally:
+        sys.modules.pop("hermes_cli.main", None)
+
+    assert calls["n"] == 1
+    assert env_loader.get_secret_source("ANTHROPIC_API_KEY") == "bitwarden"
