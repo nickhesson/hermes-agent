@@ -468,7 +468,7 @@ def main():
     args = ap.parse_args()
 
     try:
-        registry = json.loads(Path(args.registry).read_text())
+        registry = json.loads(Path(args.registry).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as e:
         print(f"FATAL: cannot read registry {args.registry}: {e}", file=sys.stderr)
         return 1
